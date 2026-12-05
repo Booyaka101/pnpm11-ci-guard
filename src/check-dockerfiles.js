@@ -10,6 +10,8 @@ const {
   isUnsupportedGlobalInstall,
   usesRemovedResolutionOnly,
   resolutionOnlyFinding,
+  usesExplicitFrozenLockfileValue,
+  frozenLockfileFinding,
   shadowedBuiltinCall,
 } = require('./pnpm-commands.js');
 
@@ -79,8 +81,12 @@ function checkDockerfiles({ rootDir, dockerfiles, hasWorkspaceYaml, hasBuildAppr
       // Strip the RUN keyword so the parser sees the shell command itself.
       const shell = instruction.text.replace(/^[A-Za-z]+\s*/, '');
 
+      let searchFrom = 0;
+
       for (const invocation of findPnpmInvocations(shell)) {
-        const line = locateSegmentLine(instruction, invocation);
+        const located = locateSegmentLine(instruction, invocation, searchFrom);
+        const line = located.line;
+        searchFrom = located.nextIndex;
 
         if (isUnsupportedGlobalInstall(invocation)) {
           findings.push(
@@ -102,6 +108,11 @@ function checkDockerfiles({ rootDir, dockerfiles, hasWorkspaceYaml, hasBuildAppr
 
         if (usesRemovedResolutionOnly(invocation)) {
           findings.push(resolutionOnlyFinding({ file, line, context: 'RUN' }));
+        }
+
+        const frozenValue = usesExplicitFrozenLockfileValue(invocation);
+        if (frozenValue) {
+          findings.push(frozenLockfileFinding({ file, line, context: 'RUN', ...frozenValue }));
         }
 
         const builtin = shadowedBuiltinCall(invocation);
@@ -163,17 +174,20 @@ function checkDockerfiles({ rootDir, dockerfiles, hasWorkspaceYaml, hasBuildAppr
 }
 
 /** Find the physical line a shell segment sits on within a multi-line RUN. */
-function locateSegmentLine(instruction, invocation) {
-  const needle = invocation.subcommand
-    ? `pnpm ${invocation.subcommand}`
-    : 'pnpm';
-  for (const part of instruction.physicalLines) {
-    if (part.text.includes(needle)) return part.line;
+function locateSegmentLine(instruction, invocation, fromIndex = 0) {
+  const parts = instruction.physicalLines;
+  const needle = invocation.subcommand ? `pnpm ${invocation.subcommand}` : 'pnpm';
+  const candidates = invocation.segment ? [invocation.segment, needle, 'pnpm'] : [needle, 'pnpm'];
+
+  for (const target of candidates) {
+    for (let idx = fromIndex; idx < parts.length; idx += 1) {
+      const pos = parts[idx].text.indexOf(target);
+      if (pos === -1) continue;
+      const hasMoreOnLine = parts[idx].text.indexOf('pnpm', pos + target.length) !== -1;
+      return { line: parts[idx].line, nextIndex: hasMoreOnLine ? idx : idx + 1 };
+    }
   }
-  for (const part of instruction.physicalLines) {
-    if (part.text.includes('pnpm')) return part.line;
-  }
-  return instruction.startLine;
+  return { line: instruction.startLine, nextIndex: fromIndex };
 }
 
 /**

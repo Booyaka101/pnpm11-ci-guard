@@ -40,9 +40,23 @@ const VALUE_FLAGS = new Set([
 /** Split a shell command into independently-executed segments. */
 function splitSegments(command) {
   return String(command)
+    .replace(/\\\r?\n/g, ' ')
     .split(/&&|\|\||[;\n|]/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function stripQuotes(token) {
+  if (typeof token !== 'string' || token.length < 2) return token;
+  const first = token[0];
+  const last = token[token.length - 1];
+  return (first === '"' || first === "'") && last === first ? token.slice(1, -1) : token;
+}
+
+function normalizeBooleanLiteral(token) {
+  if (typeof token !== 'string') return null;
+  const lower = stripQuotes(token).toLowerCase();
+  return lower === 'true' || lower === 'false' ? lower : null;
 }
 
 /**
@@ -59,6 +73,12 @@ function parsePnpmInvocation(segment) {
 
   // Skip Docker RUN-level flags such as --mount=type=cache,...
   while (i < tokens.length && tokens[i].startsWith('--mount')) i += 1;
+  // Skip leading inline env assignments and an optional `env` prefix (e.g. `CI=true pnpm ...`).
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i += 1;
+  if (tokens[i] === 'env') {
+    i += 1;
+    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i += 1;
+  }
   // Skip `corepack` / `npx` style prefixes.
   if (tokens[i] === 'corepack') i += 1;
 
@@ -74,10 +94,24 @@ function parsePnpmInvocation(segment) {
 
   for (; i < tokens.length; i += 1) {
     const token = tokens[i];
+    if (token === '--') {
+      args.push(...tokens.slice(i + 1));
+      break;
+    }
     if (token.startsWith('-')) {
       flags.push(token);
       const name = token.split('=')[0];
-      if (!token.includes('=') && VALUE_FLAGS.has(name)) i += 1;
+      if (!token.includes('=')) {
+        if (VALUE_FLAGS.has(name)) {
+          i += 1;
+        } else if (name === '--frozen-lockfile' && normalizeBooleanLiteral(tokens[i + 1])) {
+          // Consume an explicit true/false literal right after --frozen-lockfile so
+          // `pnpm --frozen-lockfile false install` still locates `install` and
+          // `pnpm install --frozen-lockfile false` does not treat `false` as a package arg.
+          flags[flags.length - 1] = `${token} ${tokens[i + 1]}`;
+          i += 1;
+        }
+      }
       continue;
     }
     if (subcommand === null) {
@@ -131,28 +165,100 @@ function usesRemovedResolutionOnly(invocation) {
 }
 
 /**
+ * Shared builder for pnpm 12 install-flag FAIL findings used by Dockerfile and workflow checkers.
+ */
+function v12InstallFlagFinding({ file, line, context, rule, key, describe }) {
+  const where = line == null ? file : `${file}:${line}`;
+  const { message, short, fix } = describe(where);
+  return makeFinding({
+    severity: 'fail',
+    rule,
+    file,
+    line,
+    context,
+    key,
+    message,
+    short,
+    fix,
+    docs: DOCS_V12,
+  });
+}
+
+/**
  * The finding for the above, shared by the Dockerfile and workflow checkers because the
  * command and the advice are identical in both; only the location differs.
  *
  * @param {{file: string, line: number|null, context: string}} site
  */
 function resolutionOnlyFinding({ file, line, context }) {
-  const where = line == null ? file : `${file}:${line}`;
-  return makeFinding({
-    severity: 'fail',
-    rule: RULES.PNPM12_RESOLUTION_ONLY,
+  return v12InstallFlagFinding({
     file,
     line,
     context,
+    rule: RULES.PNPM12_RESOLUTION_ONLY,
     key: '--resolution-only',
-    message:
-      `FAIL: ${where}: \`pnpm install --resolution-only\` (${context}) stops the build on ` +
-      `pnpm 12 with "error: unexpected argument '--resolution-only' found". Run ` +
-      '`pnpm peers check` instead: it reads the peer dependency issues out of the lockfile, ' +
-      'so it needs neither a re-resolution nor an install.',
-    short: `${where}: \`pnpm install --resolution-only\` is removed in pnpm 12 (use \`pnpm peers check\`)`,
-    fix: 'Replace with `pnpm peers check`',
-    docs: DOCS_V12,
+    describe: (where) => ({
+      message:
+        `FAIL: ${where}: \`pnpm install --resolution-only\` (${context}) stops the build on ` +
+        `pnpm 12 with "error: unexpected argument '--resolution-only' found". Run ` +
+        '`pnpm peers check` instead: it reads the peer dependency issues out of the lockfile, ' +
+        'so it needs neither a re-resolution nor an install.',
+      short: `${where}: \`pnpm install --resolution-only\` is removed in pnpm 12 (use \`pnpm peers check\`)`,
+      fix: 'Replace with `pnpm peers check`',
+    }),
+  });
+}
+
+/**
+ * DETECTION 11 — `pnpm install --frozen-lockfile false|true` or `--frozen-lockfile=false|true`.
+ * pnpm 12 rejects space-separated boolean values on `--frozen-lockfile` (`pnpm/pnpm#14741`),
+ * and pnpm 12.0-12.3 also rejected the `=` form. Recommend `--no-frozen-lockfile` or bare
+ * `--frozen-lockfile`.
+ *
+ * @param {{subcommand: string|null, args: string[], flags: string[]}} invocation
+ * @returns {{raw: string, value: 'true'|'false'}|null}
+ */
+function usesExplicitFrozenLockfileValue(invocation) {
+  if (!isInstall(invocation)) return null;
+  for (const flag of invocation.flags) {
+    if (flag.startsWith('--frozen-lockfile=')) {
+      const value = normalizeBooleanLiteral(flag.slice('--frozen-lockfile='.length));
+      if (value) return { raw: flag, value };
+      continue;
+    }
+    if (flag.startsWith('--frozen-lockfile ')) {
+      const value = normalizeBooleanLiteral(flag.slice('--frozen-lockfile '.length));
+      if (value) return { raw: flag, value };
+    }
+  }
+  return null;
+}
+
+/**
+ * Build the FAIL finding for an explicit boolean value passed to `--frozen-lockfile`.
+ *
+ * @param {{file: string, line: number|null, context: string, value: string, raw?: string}} site
+ */
+function frozenLockfileFinding({ file, line, context, value, raw }) {
+  const normalized = normalizeBooleanLiteral(value) || String(value).toLowerCase();
+  const used = raw || `--frozen-lockfile ${normalized}`;
+  const replacement =
+    normalized === 'false' ? 'pnpm install --no-frozen-lockfile' : 'pnpm install --frozen-lockfile';
+  const detail = used.includes('=')
+    ? `passes an explicit boolean value that pnpm 12.0-12.3 rejects and pnpm 12 docs replace. Use \`${replacement}\` instead.`
+    : `stops the build on pnpm 12 because boolean flags no longer accept separate value arguments. Use \`${replacement}\` instead.`;
+
+  return v12InstallFlagFinding({
+    file,
+    line,
+    context,
+    rule: RULES.PNPM12_FROZEN_LOCKFILE_VALUE,
+    key: '--frozen-lockfile',
+    describe: (where) => ({
+      message: `FAIL: ${where}: \`pnpm install ${used}\` (${context}) ${detail}`,
+      short: `${where}: \`pnpm install ${used}\` passes an explicit boolean value (use \`${replacement}\`)`,
+      fix: `Replace with \`${replacement}\``,
+    }),
   });
 }
 
@@ -175,5 +281,7 @@ module.exports = {
   isUnsupportedGlobalInstall,
   usesRemovedResolutionOnly,
   resolutionOnlyFinding,
+  usesExplicitFrozenLockfileValue,
+  frozenLockfileFinding,
   shadowedBuiltinCall,
 };

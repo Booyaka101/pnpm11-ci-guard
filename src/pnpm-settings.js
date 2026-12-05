@@ -1,66 +1,70 @@
 'use strict';
 
 // Snapshot of the settings pnpm recognises in pnpm-workspace.yaml, read from pnpm's own
-// recognizer on 2026-09-21 against pnpm 12.5.1: the three key lists and the WorkspaceSettings
-// serde fields in pnpm/crates/config/src/known_settings.rs, unioned with the type tables in
-// pnpm/crates/config/src/config_types.rs. pnpm matches on the camelCase spelling, so kebab-case
-// spellings of these same names are known too (pnpm warns about those separately).
+// recognizer on 2026-10-21 against pnpm 12.15.0: the three key lists and the WorkspaceSettings
+// serde fields in pnpm/crates/config/src/known_settings.rs and workspace_yaml/settings.rs,
+// unioned with the type tables in pnpm/crates/config/src/config_types.rs and the `include`
+// key in pnpm/crates/workspace/src/include.rs. pnpm matches on the camelCase spelling, so
+// kebab-case spellings of these same names are known too (pnpm warns about those separately).
 // A setting added to pnpm after this date is absent here, which is why an unknown key that is
 // not a near-miss of a known one never escalates past a warning.
 
-const SNAPSHOT_DATE = '2026-09-21';
-const SNAPSHOT_PNPM_VERSION = '12.5.1';
+const SNAPSHOT_DATE = '2026-10-21';
+const SNAPSHOT_PNPM_VERSION = '12.15.0';
 
 const KNOWN_SETTINGS = [
-  'access', 'aggregateOutput', 'allowBuilds', 'allowNew', 'allowSameVersion',
-  'allowUnusedPatches', 'allowedDeprecatedVersions', 'audit', 'auditConfig', 'auditIgnorePrune',
-  'auditLevel', 'auth', 'authConfig', 'autoConfirmAllPrompts', 'autoInstallPeers',
-  'autoInstallPeersFromHighestMatch', 'bail', 'bin', 'binLinks', 'blockExoticSubdeps', 'ca',
-  'cacheDir', 'cafile', 'cargo', 'catalog', 'catalogMode', 'catalogPrune', 'catalogs', 'cert',
-  'changedFilesIgnorePattern', 'childConcurrency', 'ci', 'cleanupUnusedCatalogs', 'color',
-  'commitHooks', 'concurrencyGroups', 'configByUri', 'configDependencies', 'configDir', 'cpu',
-  'dangerouslyAllowAllBuilds', 'dedupeDirectDeps', 'dedupeInjectedDeps', 'dedupePeerDependents',
-  'dedupePeers', 'deployAllFiles', 'depth', 'description', 'dev', 'dir',
-  'disallowWorkspaceCycles', 'dlxCacheMaxAge', 'dryRun', 'embedReadme',
-  'enableGlobalVirtualStore', 'enableModulesDir', 'enablePnp', 'enablePrePostScripts',
-  'engineStrict', 'excludeLinksFromLockfile', 'executionEnv', 'extendNodePath',
-  'externalDependencies', 'extraBinPaths', 'extraEnv', 'failIfNoMatch', 'fetchMinSpeedKiBps',
-  'fetchRetries', 'fetchRetryFactor', 'fetchRetryMaxtimeout', 'fetchRetryMintimeout',
-  'fetchTimeout', 'fetchWarnTimeoutMs', 'fetchingConcurrency', 'filter', 'filterProd', 'force',
-  'forceLegacyDeploy', 'frozenLockfile', 'frozenStore', 'git', 'gitBranchLockfile', 'gitChecks',
-  'gitShallowHosts', 'gitTagVersion', 'global', 'globalBinDir', 'globalDir', 'globalPath',
-  'globalPkgDir', 'globalPnpmfile', 'globalPrefix', 'globalShims', 'globalVirtualStoreDir',
-  'hoist', 'hoistPattern', 'hoistWorkspacePackages', 'hoistingLimits', 'httpProxy', 'httpsProxy',
-  'ignoreCompatibilityDb', 'ignoreCurrentSpecifiers', 'ignorePnpmfile', 'ignoreScripts',
-  'ignoreWorkspace', 'ignoreWorkspaceCycles', 'ignoreWorkspaceRootCheck',
-  'ignoredBuiltDependencies', 'ignoredOptionalDependencies', 'includeWorkspaceRoot',
-  'initAuthorEmail', 'initAuthorName', 'initAuthorUrl', 'initLicense', 'initPackageManager',
-  'initType', 'initVersion', 'injectWorkspacePackages', 'json', 'key', 'legacyDirFiltering',
-  'libc', 'linkWorkspacePackages', 'localAddress', 'lockfile', 'lockfileDir',
-  'lockfileIncludeTarballUrl', 'lockfileOnly', 'loglevel', 'long', 'maxSockets', 'maxsockets',
-  'mergeGitBranchLockfiles', 'mergeGitBranchLockfilesBranchPattern', 'message',
+  'access', 'addMissingPeerTypes', 'aggregateOutput', 'allowBuilds', 'allowNew',
+  'allowSameVersion', 'allowUnusedPatches', 'allowedDeprecatedVersions', 'audit', 'auditConfig',
+  'auditIgnorePrune', 'auditLevel', 'auth', 'authConfig', 'autoConfirmAllPrompts', 'autoDedupe',
+  'autoInstallPeers', 'autoInstallPeersFromHighestMatch', 'bail', 'bin', 'binLinks',
+  'blockExoticSubdeps', 'bootConfig', 'ca', 'cacheDir', 'cafile', 'cargo', 'catalog',
+  'catalogMode', 'catalogPrune', 'catalogs', 'cert', 'changedFilesIgnorePattern',
+  'childConcurrency', 'ci', 'cleanupUnusedCatalogs', 'color', 'commitHooks', 'concurrencyGroups',
+  'configByUri', 'configDependencies', 'configDir', 'cpu', 'dangerouslyAllowAllBuilds',
+  'dedupeDirectDeps', 'dedupeInjectedDeps', 'dedupePeerDependents', 'dedupePeers',
+  'deployAllFiles', 'depth', 'description', 'dev', 'dir', 'disallowWorkspaceCycles',
+  'dlxCacheMaxAge', 'dryRun', 'embedReadme', 'enableGlobalVirtualStore', 'enableModulesDir',
+  'enablePnp', 'enablePrePostScripts', 'engineStrict', 'excludeLinksFromLockfile', 'executionEnv',
+  'extendNodePath', 'externalDependencies', 'extraBinPaths', 'extraEnv', 'failIfNoMatch',
+  'fetchMinSpeedKiBps', 'fetchRetries', 'fetchRetryFactor', 'fetchRetryMaxtimeout',
+  'fetchRetryMintimeout', 'fetchTimeout', 'fetchWarnTimeoutMs', 'fetchingConcurrency', 'filter',
+  'filterProd', 'force', 'forceIgnoresPlatform', 'forceLegacyDeploy', 'frozenLockfile',
+  'frozenStore', 'git', 'gitBranchLockfile', 'gitChecks', 'gitShallowHosts', 'gitTagVersion',
+  'global', 'globalBinDir', 'globalDir', 'globalPath', 'globalPkgDir', 'globalPnpmfile',
+  'globalPrefix', 'globalShims', 'globalVirtualStoreDir', 'hoist', 'hoistPattern',
+  'hoistWorkspacePackages', 'hoistingLimits', 'httpProxy', 'httpsProxy', 'ignoreCompatibilityDb',
+  'ignoreCurrentSpecifiers', 'ignorePnpmfile', 'ignoreScripts', 'ignoreWorkspace',
+  'ignoreWorkspaceCycles', 'ignoreWorkspaceRootCheck', 'ignoredBuiltDependencies',
+  'ignoredOptionalDependencies', 'include', 'includeWorkspaceRoot', 'initAuthorEmail',
+  'initAuthorName', 'initAuthorUrl', 'initLicense', 'initPackageManager', 'initType',
+  'initVersion', 'injectWorkspacePackages', 'json', 'key', 'legacyDirFiltering', 'libc',
+  'linkWorkspacePackages', 'localAddress', 'lockfile', 'lockfileDir', 'lockfileIncludeTarballUrl',
+  'lockfileOnly', 'loglevel', 'long', 'macosBackup', 'maxSockets', 'maxTarballUnpackedSize',
+  'maxsockets', 'mergeGitBranchLockfiles', 'mergeGitBranchLockfilesBranchPattern', 'message',
   'minimumReleaseAge', 'minimumReleaseAgeExclude', 'minimumReleaseAgeExcludePrune',
   'minimumReleaseAgeIgnoreMissingTime', 'minimumReleaseAgeStrict', 'modulesCacheMaxAge',
-  'modulesDir', 'namedRegistries', 'networkConcurrency', 'neverBuiltDependencies', 'noProxy',
-  'nodeDownloadMirrors', 'nodeExperimentalPackageMap', 'nodeLinker', 'nodeOptions',
-  'nodePackageMapType', 'nodeVersion', 'noproxy', 'npmPath', 'npmrcAuthFile', 'offline', 'only',
-  'onlyBuiltDependencies', 'onlyBuiltDependenciesFile', 'optimisticRepeatInstall', 'optional',
-  'os', 'otp', 'overrides', 'packDestination', 'packGzipLevel', 'packageConfigs',
-  'packageExtensions', 'packageImportMethod', 'packageLock', 'packageManagerNetworkConfig',
-  'packageManagerRegistries', 'packages', 'parseable', 'patchedDependencies', 'patchesDir',
-  'peerDependencyRules', 'peersSuffixMaxLength', 'pending', 'pipelineBase', 'pipelines',
-  'pmOnFail', 'pnpmExecPath', 'pnpmHomeDir', 'pnpmfile', 'pnprServer', 'preferFrozenLockfile',
+  'modulesDir', 'modulesDirsByProjectName', 'namedRegistries', 'networkConcurrency',
+  'neverBuiltDependencies', 'noProxy', 'nodeDownloadMirrors', 'nodeExperimentalPackageMap',
+  'nodeLinker', 'nodeOptions', 'nodePackageMap', 'nodePackageMapType', 'nodeVersion', 'noproxy',
+  'npmPath', 'npmrcAuthFile', 'offline', 'only', 'onlyBuiltDependencies',
+  'onlyBuiltDependenciesFile', 'optimisticRepeatInstall', 'optional', 'os', 'otp', 'overrides',
+  'packDestination', 'packGzipLevel', 'packageConfigs', 'packageExtensions',
+  'packageImportMethod', 'packageLock', 'packageManagerNetworkConfig', 'packageManagerRegistries',
+  'packages', 'parseable', 'patchedDependencies', 'patchesDir', 'peerDependencyRules',
+  'peersSuffixMaxLength', 'pending', 'permissions', 'pipelineBase', 'pipelines', 'pmOnFail',
+  'pnpmExecPath', 'pnpmHomeDir', 'pnpmfile', 'pnprServer', 'preferFrozenLockfile',
   'preferOffline', 'preferSymlinkedExecutables', 'preferWorkspacePackages', 'prefix',
   'preserveAbsolutePaths', 'production', 'progress', 'provenance', 'proxy', 'publicHoistPattern',
-  'publishBranch', 'python', 'recursive', 'recursiveInstall', 'registries', 'registriesByPrefix',
-  'registriesByScope', 'registry', 'registryOptionsByUrl', 'registrySupportsTimeField',
-  'remoteSideEffectsCache', 'reporter', 'reporterHidePrefix', 'requiredScripts', 'resolutionMode',
-  'resolvePeersFromWorkspaceRoot', 'reverse', 'runtime', 'runtimeOnFail', 'save',
-  'saveCatalogName', 'saveDev', 'saveExact', 'saveOptional', 'savePeer', 'savePrefix', 'saveProd',
-  'saveWorkspaceProtocol', 'scope', 'scriptShell', 'scriptsPrependNodePath', 'shamefullyHoist',
-  'sharedWorkspaceLockfile', 'shellEmulator', 'sideEffectsCache', 'sideEffectsCacheRead',
-  'sideEffectsCacheReadonly', 'sideEffectsCacheWrite', 'signGitTag', 'skipManifestObfuscation',
-  'sort', 'stateDir', 'storeDir', 'stream', 'strictDepBuilds', 'strictPeerDependencies',
+  'publishBranch', 'publishWaitTimeout', 'python', 'recursive', 'recursiveInstall', 'registries',
+  'registriesByPrefix', 'registriesByScope', 'registry', 'registryOptionsByUrl',
+  'registrySupportsTimeField', 'remoteCache', 'remoteSideEffectsCache', 'reporter',
+  'reporterHidePrefix', 'requiredScripts', 'resolutionMode', 'resolvePeersFromWorkspaceRoot',
+  'reverse', 'runtime', 'runtimeOnFail', 'save', 'saveCatalogName', 'saveDev', 'saveExact',
+  'saveOptional', 'savePeer', 'savePrefix', 'saveProd', 'saveTypes', 'saveWorkspaceProtocol',
+  'scope', 'scriptShell', 'scriptsPrependNodePath', 'shamefullyHoist', 'sharedWorkspaceLockfile',
+  'shellEmulator', 'sideEffectsCache', 'sideEffectsCacheRead', 'sideEffectsCacheReadonly',
+  'sideEffectsCacheWrite', 'signGitTag', 'skills', 'skipManifestObfuscation', 'sort', 'stateDir',
+  'storeDir', 'storeIndexFormat', 'stream', 'strictDepBuilds', 'strictPeerDependencies',
   'strictSsl', 'strictStorePkgContentCheck', 'supportedArchitectures', 'symlink',
   'syncInjectedDepsAfterScripts', 'tag', 'tagVersionPrefix', 'tasks', 'testPattern', 'tools',
   'trustLockfile', 'trustPolicy', 'trustPolicyExclude', 'trustPolicyExcludePrune',
@@ -78,7 +82,7 @@ const KNOWN_SETTINGS = [
 const REFUSED_SETTINGS = [
   'allProjects', 'allProjectsGraph', 'authConfig', 'bin', 'cliOptions', 'configByUri',
   'configDir', 'dir', 'explicitlySetKeys', 'finders', 'globalBinDir', 'globalDir', 'globalPkgDir',
-  'hooks', 'npmrcAuthFile', 'packageManager', 'packageManagerNetworkConfig',
+  'hooks', 'macosBackup', 'npmrcAuthFile', 'packageManager', 'packageManagerNetworkConfig',
   'packageManagerRegistries', 'pnpmHomeDir', 'prodAllProjectsGraph',
   'prodOnlySelectedProjectDirs', 'rootProjectManifest', 'rootProjectManifestDir', 'scope',
   'selectedProjectsGraph', 'stateDir', 'userConfig', 'userconfig', 'wantedPackageManager',
@@ -93,7 +97,7 @@ const refusedSet = new Set(REFUSED_SETTINGS);
 
 // lodash-style word split, which is what pnpm's to_camel_case is built on: it breaks on
 // separators and on case boundaries so 'node-linker' and 'nodeLinker' collapse to one name.
-const WORDS = /[A-Z]{2,}(?=[A-Z][a-z]+|d|)|[A-Z]?[a-z]+d*|[A-Z]+d*|d+/g;
+const WORDS = /[A-Z]{2,}(?=[A-Z][a-z]+|\d|\b)|[A-Z]?[a-z]+\d*|[A-Z]+\d*|\d+/g;
 
 function toCamelCase(key) {
   const parts = String(key).match(WORDS);
