@@ -10,7 +10,7 @@ const USAGE = `pnpm11-ci-guard v${VERSION}
   Catch the pnpm v11 migration in the two places pnpm's own codemod does not
   reach: your Dockerfiles and your CI workflows. These changes keep the build
   green while quietly ignoring your configuration. The v11 to v12 hop is
-  checked too, including the one removed flag that stops a build outright.
+  checked too, including the CLI flags that stop a build outright.
 
 USAGE
   npx pnpm11-ci-guard [options]
@@ -41,6 +41,7 @@ CHECKS (v10 to v11)
 
 CHECKS (v11 to v12)
   FAIL  pnpm12-resolution-only           \`pnpm install --resolution-only\` is rejected by v12
+  FAIL  pnpm12-frozen-lockfile-value     \`pnpm install --frozen-lockfile false\` is rejected by v12
   FAIL  pnpm12-unknown-workspace-setting unknown pnpm-workspace.yaml key (FAIL when pnpm is pinned)
   WARN  pnpm12-ssh-git-dependency        git+ssh:// dep on a host v12 resolves over HTTPS
 

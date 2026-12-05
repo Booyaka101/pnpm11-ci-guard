@@ -4244,6 +4244,7 @@ const RULES = {
   DOCKER_MISSING_CI_ENV: 'docker-missing-ci-env',
   UNREADABLE_INPUT: 'unreadable-input',
   PNPM12_RESOLUTION_ONLY: 'pnpm12-resolution-only',
+  PNPM12_FROZEN_LOCKFILE_VALUE: 'pnpm12-frozen-lockfile-value',
   PNPM12_UNKNOWN_WORKSPACE_SETTING: 'pnpm12-unknown-workspace-setting',
   PNPM12_SSH_GIT_DEPENDENCY: 'pnpm12-ssh-git-dependency',
 };
@@ -4386,6 +4387,19 @@ function splitSegments(command) {
     .filter(Boolean);
 }
 
+function stripQuotes(token) {
+  if (typeof token !== 'string' || token.length < 2) return token;
+  const first = token[0];
+  const last = token[token.length - 1];
+  return (first === '"' || first === "'") && last === first ? token.slice(1, -1) : token;
+}
+
+function normalizeBooleanLiteral(token) {
+  if (typeof token !== 'string') return null;
+  const lower = stripQuotes(token).toLowerCase();
+  return lower === 'true' || lower === 'false' ? lower : null;
+}
+
 /**
  * Parse one shell segment into a pnpm invocation, or null when pnpm is not the
  * program being run. Recognises `pnpm`, `pnpm.cjs`, `/usr/local/bin/pnpm`,
@@ -4415,10 +4429,24 @@ function parsePnpmInvocation(segment) {
 
   for (; i < tokens.length; i += 1) {
     const token = tokens[i];
+    if (token === '--') {
+      args.push(...tokens.slice(i + 1));
+      break;
+    }
     if (token.startsWith('-')) {
       flags.push(token);
       const name = token.split('=')[0];
-      if (!token.includes('=') && VALUE_FLAGS.has(name)) i += 1;
+      if (!token.includes('=')) {
+        if (VALUE_FLAGS.has(name)) {
+          i += 1;
+        } else if (name === '--frozen-lockfile' && normalizeBooleanLiteral(tokens[i + 1])) {
+          // Consume an explicit true/false literal right after --frozen-lockfile so
+          // `pnpm --frozen-lockfile false install` still locates `install` and
+          // `pnpm install --frozen-lockfile false` does not treat `false` as a package arg.
+          flags[flags.length - 1] = `${token} ${tokens[i + 1]}`;
+          i += 1;
+        }
+      }
       continue;
     }
     if (subcommand === null) {
@@ -4472,28 +4500,100 @@ function usesRemovedResolutionOnly(invocation) {
 }
 
 /**
+ * Shared builder for pnpm 12 install-flag FAIL findings used by Dockerfile and workflow checkers.
+ */
+function v12InstallFlagFinding({ file, line, context, rule, key, describe }) {
+  const where = line == null ? file : `${file}:${line}`;
+  const { message, short, fix } = describe(where);
+  return makeFinding({
+    severity: 'fail',
+    rule,
+    file,
+    line,
+    context,
+    key,
+    message,
+    short,
+    fix,
+    docs: DOCS_V12,
+  });
+}
+
+/**
  * The finding for the above, shared by the Dockerfile and workflow checkers because the
  * command and the advice are identical in both; only the location differs.
  *
  * @param {{file: string, line: number|null, context: string}} site
  */
 function resolutionOnlyFinding({ file, line, context }) {
-  const where = line == null ? file : `${file}:${line}`;
-  return makeFinding({
-    severity: 'fail',
-    rule: RULES.PNPM12_RESOLUTION_ONLY,
+  return v12InstallFlagFinding({
     file,
     line,
     context,
+    rule: RULES.PNPM12_RESOLUTION_ONLY,
     key: '--resolution-only',
-    message:
-      `FAIL: ${where}: \`pnpm install --resolution-only\` (${context}) stops the build on ` +
-      `pnpm 12 with "error: unexpected argument '--resolution-only' found". Run ` +
-      '`pnpm peers check` instead: it reads the peer dependency issues out of the lockfile, ' +
-      'so it needs neither a re-resolution nor an install.',
-    short: `${where}: \`pnpm install --resolution-only\` is removed in pnpm 12 (use \`pnpm peers check\`)`,
-    fix: 'Replace with `pnpm peers check`',
-    docs: DOCS_V12,
+    describe: (where) => ({
+      message:
+        `FAIL: ${where}: \`pnpm install --resolution-only\` (${context}) stops the build on ` +
+        `pnpm 12 with "error: unexpected argument '--resolution-only' found". Run ` +
+        '`pnpm peers check` instead: it reads the peer dependency issues out of the lockfile, ' +
+        'so it needs neither a re-resolution nor an install.',
+      short: `${where}: \`pnpm install --resolution-only\` is removed in pnpm 12 (use \`pnpm peers check\`)`,
+      fix: 'Replace with `pnpm peers check`',
+    }),
+  });
+}
+
+/**
+ * DETECTION 11 — `pnpm install --frozen-lockfile false|true` or `--frozen-lockfile=false|true`.
+ * pnpm 12 rejects space-separated boolean values on `--frozen-lockfile` (`pnpm/pnpm#14741`),
+ * and pnpm 12.0-12.3 also rejected the `=` form. Recommend `--no-frozen-lockfile` or bare
+ * `--frozen-lockfile`.
+ *
+ * @param {{subcommand: string|null, args: string[], flags: string[]}} invocation
+ * @returns {{raw: string, value: 'true'|'false'}|null}
+ */
+function usesExplicitFrozenLockfileValue(invocation) {
+  if (!isInstall(invocation)) return null;
+  for (const flag of invocation.flags) {
+    if (flag.startsWith('--frozen-lockfile=')) {
+      const value = normalizeBooleanLiteral(flag.slice('--frozen-lockfile='.length));
+      if (value) return { raw: flag, value };
+      continue;
+    }
+    if (flag.startsWith('--frozen-lockfile ')) {
+      const value = normalizeBooleanLiteral(flag.slice('--frozen-lockfile '.length));
+      if (value) return { raw: flag, value };
+    }
+  }
+  return null;
+}
+
+/**
+ * Build the FAIL finding for an explicit boolean value passed to `--frozen-lockfile`.
+ *
+ * @param {{file: string, line: number|null, context: string, value: string, raw?: string}} site
+ */
+function frozenLockfileFinding({ file, line, context, value, raw }) {
+  const normalized = normalizeBooleanLiteral(value) || String(value).toLowerCase();
+  const used = raw || `--frozen-lockfile ${normalized}`;
+  const replacement =
+    normalized === 'false' ? 'pnpm install --no-frozen-lockfile' : 'pnpm install --frozen-lockfile';
+  const detail = used.includes('=')
+    ? `passes an explicit boolean value that pnpm 12.0-12.3 rejects and pnpm 12 docs replace. Use \`${replacement}\` instead.`
+    : `stops the build on pnpm 12 because boolean flags no longer accept separate value arguments. Use \`${replacement}\` instead.`;
+
+  return v12InstallFlagFinding({
+    file,
+    line,
+    context,
+    rule: RULES.PNPM12_FROZEN_LOCKFILE_VALUE,
+    key: '--frozen-lockfile',
+    describe: (where) => ({
+      message: `FAIL: ${where}: \`pnpm install ${used}\` (${context}) ${detail}`,
+      short: `${where}: \`pnpm install ${used}\` passes an explicit boolean value (use \`${replacement}\`)`,
+      fix: `Replace with \`${replacement}\``,
+    }),
   });
 }
 
@@ -4516,6 +4616,8 @@ module.exports = {
   isUnsupportedGlobalInstall,
   usesRemovedResolutionOnly,
   resolutionOnlyFinding,
+  usesExplicitFrozenLockfileValue,
+  frozenLockfileFinding,
   shadowedBuiltinCall,
 };
 
@@ -4525,66 +4627,70 @@ __define("pnpm-settings.js", function (module, exports, require) {
 'use strict';
 
 // Snapshot of the settings pnpm recognises in pnpm-workspace.yaml, read from pnpm's own
-// recognizer on 2026-09-21 against pnpm 12.5.1: the three key lists and the WorkspaceSettings
-// serde fields in pnpm/crates/config/src/known_settings.rs, unioned with the type tables in
-// pnpm/crates/config/src/config_types.rs. pnpm matches on the camelCase spelling, so kebab-case
-// spellings of these same names are known too (pnpm warns about those separately).
+// recognizer on 2026-10-21 against pnpm 12.15.0: the three key lists and the WorkspaceSettings
+// serde fields in pnpm/crates/config/src/known_settings.rs and workspace_yaml/settings.rs,
+// unioned with the type tables in pnpm/crates/config/src/config_types.rs and the `include`
+// key in pnpm/crates/workspace/src/include.rs. pnpm matches on the camelCase spelling, so
+// kebab-case spellings of these same names are known too (pnpm warns about those separately).
 // A setting added to pnpm after this date is absent here, which is why an unknown key that is
 // not a near-miss of a known one never escalates past a warning.
 
-const SNAPSHOT_DATE = '2026-09-21';
-const SNAPSHOT_PNPM_VERSION = '12.5.1';
+const SNAPSHOT_DATE = '2026-10-21';
+const SNAPSHOT_PNPM_VERSION = '12.15.0';
 
 const KNOWN_SETTINGS = [
-  'access', 'aggregateOutput', 'allowBuilds', 'allowNew', 'allowSameVersion',
-  'allowUnusedPatches', 'allowedDeprecatedVersions', 'audit', 'auditConfig', 'auditIgnorePrune',
-  'auditLevel', 'auth', 'authConfig', 'autoConfirmAllPrompts', 'autoInstallPeers',
-  'autoInstallPeersFromHighestMatch', 'bail', 'bin', 'binLinks', 'blockExoticSubdeps', 'ca',
-  'cacheDir', 'cafile', 'cargo', 'catalog', 'catalogMode', 'catalogPrune', 'catalogs', 'cert',
-  'changedFilesIgnorePattern', 'childConcurrency', 'ci', 'cleanupUnusedCatalogs', 'color',
-  'commitHooks', 'concurrencyGroups', 'configByUri', 'configDependencies', 'configDir', 'cpu',
-  'dangerouslyAllowAllBuilds', 'dedupeDirectDeps', 'dedupeInjectedDeps', 'dedupePeerDependents',
-  'dedupePeers', 'deployAllFiles', 'depth', 'description', 'dev', 'dir',
-  'disallowWorkspaceCycles', 'dlxCacheMaxAge', 'dryRun', 'embedReadme',
-  'enableGlobalVirtualStore', 'enableModulesDir', 'enablePnp', 'enablePrePostScripts',
-  'engineStrict', 'excludeLinksFromLockfile', 'executionEnv', 'extendNodePath',
-  'externalDependencies', 'extraBinPaths', 'extraEnv', 'failIfNoMatch', 'fetchMinSpeedKiBps',
-  'fetchRetries', 'fetchRetryFactor', 'fetchRetryMaxtimeout', 'fetchRetryMintimeout',
-  'fetchTimeout', 'fetchWarnTimeoutMs', 'fetchingConcurrency', 'filter', 'filterProd', 'force',
-  'forceLegacyDeploy', 'frozenLockfile', 'frozenStore', 'git', 'gitBranchLockfile', 'gitChecks',
-  'gitShallowHosts', 'gitTagVersion', 'global', 'globalBinDir', 'globalDir', 'globalPath',
-  'globalPkgDir', 'globalPnpmfile', 'globalPrefix', 'globalShims', 'globalVirtualStoreDir',
-  'hoist', 'hoistPattern', 'hoistWorkspacePackages', 'hoistingLimits', 'httpProxy', 'httpsProxy',
-  'ignoreCompatibilityDb', 'ignoreCurrentSpecifiers', 'ignorePnpmfile', 'ignoreScripts',
-  'ignoreWorkspace', 'ignoreWorkspaceCycles', 'ignoreWorkspaceRootCheck',
-  'ignoredBuiltDependencies', 'ignoredOptionalDependencies', 'includeWorkspaceRoot',
-  'initAuthorEmail', 'initAuthorName', 'initAuthorUrl', 'initLicense', 'initPackageManager',
-  'initType', 'initVersion', 'injectWorkspacePackages', 'json', 'key', 'legacyDirFiltering',
-  'libc', 'linkWorkspacePackages', 'localAddress', 'lockfile', 'lockfileDir',
-  'lockfileIncludeTarballUrl', 'lockfileOnly', 'loglevel', 'long', 'maxSockets', 'maxsockets',
-  'mergeGitBranchLockfiles', 'mergeGitBranchLockfilesBranchPattern', 'message',
+  'access', 'addMissingPeerTypes', 'aggregateOutput', 'allowBuilds', 'allowNew',
+  'allowSameVersion', 'allowUnusedPatches', 'allowedDeprecatedVersions', 'audit', 'auditConfig',
+  'auditIgnorePrune', 'auditLevel', 'auth', 'authConfig', 'autoConfirmAllPrompts', 'autoDedupe',
+  'autoInstallPeers', 'autoInstallPeersFromHighestMatch', 'bail', 'bin', 'binLinks',
+  'blockExoticSubdeps', 'bootConfig', 'ca', 'cacheDir', 'cafile', 'cargo', 'catalog',
+  'catalogMode', 'catalogPrune', 'catalogs', 'cert', 'changedFilesIgnorePattern',
+  'childConcurrency', 'ci', 'cleanupUnusedCatalogs', 'color', 'commitHooks', 'concurrencyGroups',
+  'configByUri', 'configDependencies', 'configDir', 'cpu', 'dangerouslyAllowAllBuilds',
+  'dedupeDirectDeps', 'dedupeInjectedDeps', 'dedupePeerDependents', 'dedupePeers',
+  'deployAllFiles', 'depth', 'description', 'dev', 'dir', 'disallowWorkspaceCycles',
+  'dlxCacheMaxAge', 'dryRun', 'embedReadme', 'enableGlobalVirtualStore', 'enableModulesDir',
+  'enablePnp', 'enablePrePostScripts', 'engineStrict', 'excludeLinksFromLockfile', 'executionEnv',
+  'extendNodePath', 'externalDependencies', 'extraBinPaths', 'extraEnv', 'failIfNoMatch',
+  'fetchMinSpeedKiBps', 'fetchRetries', 'fetchRetryFactor', 'fetchRetryMaxtimeout',
+  'fetchRetryMintimeout', 'fetchTimeout', 'fetchWarnTimeoutMs', 'fetchingConcurrency', 'filter',
+  'filterProd', 'force', 'forceIgnoresPlatform', 'forceLegacyDeploy', 'frozenLockfile',
+  'frozenStore', 'git', 'gitBranchLockfile', 'gitChecks', 'gitShallowHosts', 'gitTagVersion',
+  'global', 'globalBinDir', 'globalDir', 'globalPath', 'globalPkgDir', 'globalPnpmfile',
+  'globalPrefix', 'globalShims', 'globalVirtualStoreDir', 'hoist', 'hoistPattern',
+  'hoistWorkspacePackages', 'hoistingLimits', 'httpProxy', 'httpsProxy', 'ignoreCompatibilityDb',
+  'ignoreCurrentSpecifiers', 'ignorePnpmfile', 'ignoreScripts', 'ignoreWorkspace',
+  'ignoreWorkspaceCycles', 'ignoreWorkspaceRootCheck', 'ignoredBuiltDependencies',
+  'ignoredOptionalDependencies', 'include', 'includeWorkspaceRoot', 'initAuthorEmail',
+  'initAuthorName', 'initAuthorUrl', 'initLicense', 'initPackageManager', 'initType',
+  'initVersion', 'injectWorkspacePackages', 'json', 'key', 'legacyDirFiltering', 'libc',
+  'linkWorkspacePackages', 'localAddress', 'lockfile', 'lockfileDir', 'lockfileIncludeTarballUrl',
+  'lockfileOnly', 'loglevel', 'long', 'macosBackup', 'maxSockets', 'maxTarballUnpackedSize',
+  'maxsockets', 'mergeGitBranchLockfiles', 'mergeGitBranchLockfilesBranchPattern', 'message',
   'minimumReleaseAge', 'minimumReleaseAgeExclude', 'minimumReleaseAgeExcludePrune',
   'minimumReleaseAgeIgnoreMissingTime', 'minimumReleaseAgeStrict', 'modulesCacheMaxAge',
-  'modulesDir', 'namedRegistries', 'networkConcurrency', 'neverBuiltDependencies', 'noProxy',
-  'nodeDownloadMirrors', 'nodeExperimentalPackageMap', 'nodeLinker', 'nodeOptions',
-  'nodePackageMapType', 'nodeVersion', 'noproxy', 'npmPath', 'npmrcAuthFile', 'offline', 'only',
-  'onlyBuiltDependencies', 'onlyBuiltDependenciesFile', 'optimisticRepeatInstall', 'optional',
-  'os', 'otp', 'overrides', 'packDestination', 'packGzipLevel', 'packageConfigs',
-  'packageExtensions', 'packageImportMethod', 'packageLock', 'packageManagerNetworkConfig',
-  'packageManagerRegistries', 'packages', 'parseable', 'patchedDependencies', 'patchesDir',
-  'peerDependencyRules', 'peersSuffixMaxLength', 'pending', 'pipelineBase', 'pipelines',
-  'pmOnFail', 'pnpmExecPath', 'pnpmHomeDir', 'pnpmfile', 'pnprServer', 'preferFrozenLockfile',
+  'modulesDir', 'modulesDirsByProjectName', 'namedRegistries', 'networkConcurrency',
+  'neverBuiltDependencies', 'noProxy', 'nodeDownloadMirrors', 'nodeExperimentalPackageMap',
+  'nodeLinker', 'nodeOptions', 'nodePackageMap', 'nodePackageMapType', 'nodeVersion', 'noproxy',
+  'npmPath', 'npmrcAuthFile', 'offline', 'only', 'onlyBuiltDependencies',
+  'onlyBuiltDependenciesFile', 'optimisticRepeatInstall', 'optional', 'os', 'otp', 'overrides',
+  'packDestination', 'packGzipLevel', 'packageConfigs', 'packageExtensions',
+  'packageImportMethod', 'packageLock', 'packageManagerNetworkConfig', 'packageManagerRegistries',
+  'packages', 'parseable', 'patchedDependencies', 'patchesDir', 'peerDependencyRules',
+  'peersSuffixMaxLength', 'pending', 'permissions', 'pipelineBase', 'pipelines', 'pmOnFail',
+  'pnpmExecPath', 'pnpmHomeDir', 'pnpmfile', 'pnprServer', 'preferFrozenLockfile',
   'preferOffline', 'preferSymlinkedExecutables', 'preferWorkspacePackages', 'prefix',
   'preserveAbsolutePaths', 'production', 'progress', 'provenance', 'proxy', 'publicHoistPattern',
-  'publishBranch', 'python', 'recursive', 'recursiveInstall', 'registries', 'registriesByPrefix',
-  'registriesByScope', 'registry', 'registryOptionsByUrl', 'registrySupportsTimeField',
-  'remoteSideEffectsCache', 'reporter', 'reporterHidePrefix', 'requiredScripts', 'resolutionMode',
-  'resolvePeersFromWorkspaceRoot', 'reverse', 'runtime', 'runtimeOnFail', 'save',
-  'saveCatalogName', 'saveDev', 'saveExact', 'saveOptional', 'savePeer', 'savePrefix', 'saveProd',
-  'saveWorkspaceProtocol', 'scope', 'scriptShell', 'scriptsPrependNodePath', 'shamefullyHoist',
-  'sharedWorkspaceLockfile', 'shellEmulator', 'sideEffectsCache', 'sideEffectsCacheRead',
-  'sideEffectsCacheReadonly', 'sideEffectsCacheWrite', 'signGitTag', 'skipManifestObfuscation',
-  'sort', 'stateDir', 'storeDir', 'stream', 'strictDepBuilds', 'strictPeerDependencies',
+  'publishBranch', 'publishWaitTimeout', 'python', 'recursive', 'recursiveInstall', 'registries',
+  'registriesByPrefix', 'registriesByScope', 'registry', 'registryOptionsByUrl',
+  'registrySupportsTimeField', 'remoteCache', 'remoteSideEffectsCache', 'reporter',
+  'reporterHidePrefix', 'requiredScripts', 'resolutionMode', 'resolvePeersFromWorkspaceRoot',
+  'reverse', 'runtime', 'runtimeOnFail', 'save', 'saveCatalogName', 'saveDev', 'saveExact',
+  'saveOptional', 'savePeer', 'savePrefix', 'saveProd', 'saveTypes', 'saveWorkspaceProtocol',
+  'scope', 'scriptShell', 'scriptsPrependNodePath', 'shamefullyHoist', 'sharedWorkspaceLockfile',
+  'shellEmulator', 'sideEffectsCache', 'sideEffectsCacheRead', 'sideEffectsCacheReadonly',
+  'sideEffectsCacheWrite', 'signGitTag', 'skills', 'skipManifestObfuscation', 'sort', 'stateDir',
+  'storeDir', 'storeIndexFormat', 'stream', 'strictDepBuilds', 'strictPeerDependencies',
   'strictSsl', 'strictStorePkgContentCheck', 'supportedArchitectures', 'symlink',
   'syncInjectedDepsAfterScripts', 'tag', 'tagVersionPrefix', 'tasks', 'testPattern', 'tools',
   'trustLockfile', 'trustPolicy', 'trustPolicyExclude', 'trustPolicyExcludePrune',
@@ -4602,7 +4708,7 @@ const KNOWN_SETTINGS = [
 const REFUSED_SETTINGS = [
   'allProjects', 'allProjectsGraph', 'authConfig', 'bin', 'cliOptions', 'configByUri',
   'configDir', 'dir', 'explicitlySetKeys', 'finders', 'globalBinDir', 'globalDir', 'globalPkgDir',
-  'hooks', 'npmrcAuthFile', 'packageManager', 'packageManagerNetworkConfig',
+  'hooks', 'macosBackup', 'npmrcAuthFile', 'packageManager', 'packageManagerNetworkConfig',
   'packageManagerRegistries', 'pnpmHomeDir', 'prodAllProjectsGraph',
   'prodOnlySelectedProjectDirs', 'rootProjectManifest', 'rootProjectManifestDir', 'scope',
   'selectedProjectsGraph', 'stateDir', 'userConfig', 'userconfig', 'wantedPackageManager',
@@ -4617,7 +4723,7 @@ const refusedSet = new Set(REFUSED_SETTINGS);
 
 // lodash-style word split, which is what pnpm's to_camel_case is built on: it breaks on
 // separators and on case boundaries so 'node-linker' and 'nodeLinker' collapse to one name.
-const WORDS = /[A-Z]{2,}(?=[A-Z][a-z]+|d|)|[A-Z]?[a-z]+d*|[A-Z]+d*|d+/g;
+const WORDS = /[A-Z]{2,}(?=[A-Z][a-z]+|\d|\b)|[A-Z]?[a-z]+\d*|[A-Z]+\d*|\d+/g;
 
 function toCamelCase(key) {
   const parts = String(key).match(WORDS);
@@ -4699,6 +4805,8 @@ const {
   isUnsupportedGlobalInstall,
   usesRemovedResolutionOnly,
   resolutionOnlyFinding,
+  usesExplicitFrozenLockfileValue,
+  frozenLockfileFinding,
   shadowedBuiltinCall,
 } = require('./pnpm-commands.js');
 
@@ -4793,6 +4901,11 @@ function checkDockerfiles({ rootDir, dockerfiles, hasWorkspaceYaml, hasBuildAppr
           findings.push(resolutionOnlyFinding({ file, line, context: 'RUN' }));
         }
 
+        const frozenValue = usesExplicitFrozenLockfileValue(invocation);
+        if (frozenValue) {
+          findings.push(frozenLockfileFinding({ file, line, context: 'RUN', ...frozenValue }));
+        }
+
         const builtin = shadowedBuiltinCall(invocation);
         if (builtin) builtinCalls.push({ file, line, name: builtin, segment: invocation.segment });
 
@@ -4853,6 +4966,11 @@ function checkDockerfiles({ rootDir, dockerfiles, hasWorkspaceYaml, hasBuildAppr
 
 /** Find the physical line a shell segment sits on within a multi-line RUN. */
 function locateSegmentLine(instruction, invocation) {
+  if (invocation.segment) {
+    for (const part of instruction.physicalLines) {
+      if (part.text.includes(invocation.segment)) return part.line;
+    }
+  }
   const needle = invocation.subcommand
     ? `pnpm ${invocation.subcommand}`
     : 'pnpm';
@@ -4930,6 +5048,8 @@ const {
   isUnsupportedGlobalInstall,
   usesRemovedResolutionOnly,
   resolutionOnlyFinding,
+  usesExplicitFrozenLockfileValue,
+  frozenLockfileFinding,
   shadowedBuiltinCall,
 } = require('./pnpm-commands.js');
 
@@ -5039,6 +5159,11 @@ function checkWorkflows({ rootDir, workflows, actions = [] }) {
 
         if (usesRemovedResolutionOnly(invocation)) {
           findings.push(resolutionOnlyFinding({ file, line, context }));
+        }
+
+        const frozenValue = usesExplicitFrozenLockfileValue(invocation);
+        if (frozenValue) {
+          findings.push(frozenLockfileFinding({ file, line, context, ...frozenValue }));
         }
 
         const builtin = shadowedBuiltinCall(invocation);

@@ -10,11 +10,17 @@ const {
   findPnpmInvocations,
   isUnsupportedGlobalInstall,
   usesRemovedResolutionOnly,
+  usesExplicitFrozenLockfileValue,
+  frozenLockfileFinding,
   shadowedBuiltinCall,
 } = require('../src/pnpm-commands.js');
 const { httpsResolvedSshHost, readPnpmPin } = require('../src/check-package-json.js');
 const {
   SNAPSHOT_DATE,
+  SNAPSHOT_PNPM_VERSION,
+  KNOWN_SETTINGS,
+  REFUSED_SETTINGS,
+  toCamelCase,
   isKnownSetting,
   isRefusedSetting,
   closestKnownSetting,
@@ -413,4 +419,241 @@ test('two pnpm steps with the same subcommand report their own lines', (t) => {
     found.map((f) => f.line),
     [8, 10]
   );
+});
+
+// --- pnpm 12: --frozen-lockfile explicit values & 12.15 workspace settings ---
+
+test('usesExplicitFrozenLockfileValue catches = and space-separated booleans without false positives', () => {
+  const spaceFalse = parsePnpmInvocation('pnpm install --frozen-lockfile false');
+  assert.equal(spaceFalse.subcommand, 'install');
+  assert.deepEqual(spaceFalse.args, []);
+  assert.deepEqual(usesExplicitFrozenLockfileValue(spaceFalse), {
+    raw: '--frozen-lockfile false',
+    value: 'false',
+  });
+
+  const spaceTrue = parsePnpmInvocation('pnpm i --frozen-lockfile true');
+  assert.equal(spaceTrue.subcommand, 'i');
+  assert.deepEqual(usesExplicitFrozenLockfileValue(spaceTrue), {
+    raw: '--frozen-lockfile true',
+    value: 'true',
+  });
+
+  const eqFalse = parsePnpmInvocation('pnpm install --frozen-lockfile=false');
+  assert.deepEqual(usesExplicitFrozenLockfileValue(eqFalse), {
+    raw: '--frozen-lockfile=false',
+    value: 'false',
+  });
+
+  const eqTrue = parsePnpmInvocation('pnpm install --frozen-lockfile=true');
+  assert.deepEqual(usesExplicitFrozenLockfileValue(eqTrue), {
+    raw: '--frozen-lockfile=true',
+    value: 'true',
+  });
+
+  const beforeSub = parsePnpmInvocation('pnpm --frozen-lockfile false install');
+  assert.equal(beforeSub.subcommand, 'install');
+  assert.deepEqual(usesExplicitFrozenLockfileValue(beforeSub), {
+    raw: '--frozen-lockfile false',
+    value: 'false',
+  });
+
+  const bareBeforeSub = parsePnpmInvocation('pnpm --frozen-lockfile install');
+  assert.equal(bareBeforeSub.subcommand, 'install');
+  assert.equal(usesExplicitFrozenLockfileValue(bareBeforeSub), null);
+
+  assert.equal(usesExplicitFrozenLockfileValue(parsePnpmInvocation('pnpm install --frozen-lockfile')), null);
+  assert.equal(usesExplicitFrozenLockfileValue(parsePnpmInvocation('pnpm install --no-frozen-lockfile')), null);
+  assert.equal(
+    usesExplicitFrozenLockfileValue(parsePnpmInvocation('pnpm install --filter false --frozen-lockfile')),
+    null
+  );
+  assert.equal(
+    usesExplicitFrozenLockfileValue(parsePnpmInvocation('pnpm run build -- --frozen-lockfile false')),
+    null
+  );
+  assert.equal(
+    usesExplicitFrozenLockfileValue(parsePnpmInvocation('pnpm install -- --frozen-lockfile false')),
+    null
+  );
+  assert.deepEqual(
+    usesExplicitFrozenLockfileValue(parsePnpmInvocation('pnpm install --frozen-lockfile="true"')),
+    { raw: '--frozen-lockfile="true"', value: 'true' }
+  );
+  assert.deepEqual(
+    usesExplicitFrozenLockfileValue(parsePnpmInvocation("pnpm install --frozen-lockfile 'false'")),
+    { raw: "--frozen-lockfile 'false'", value: 'false' }
+  );
+});
+
+test('frozenLockfileFinding recommends --no-frozen-lockfile for false and bare --frozen-lockfile for true', () => {
+  const f = frozenLockfileFinding({ file: '.github/workflows/ci.yml', line: 8, context: "step 'Install'", value: 'false', raw: '--frozen-lockfile false' });
+  assert.equal(f.severity, 'fail');
+  assert.equal(f.rule, RULES.PNPM12_FROZEN_LOCKFILE_VALUE);
+  assert.match(f.message, /pnpm install --no-frozen-lockfile/);
+  assert.match(f.fix, /pnpm install --no-frozen-lockfile/);
+
+  const t = frozenLockfileFinding({ file: 'Dockerfile', line: 5, context: 'RUN', value: 'true', raw: '--frozen-lockfile=true' });
+  assert.equal(t.severity, 'fail');
+  assert.equal(t.rule, RULES.PNPM12_FROZEN_LOCKFILE_VALUE);
+  assert.match(t.message, /pnpm install --frozen-lockfile/);
+  assert.doesNotMatch(t.message, /--no-frozen-lockfile/);
+  assert.match(t.fix, /pnpm install --frozen-lockfile/);
+});
+
+test('workflow, composite action, and multi-line Dockerfile detect explicit --frozen-lockfile values', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-frozen-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(dir, '.github', 'workflows'), { recursive: true });
+  fs.mkdirSync(path.join(dir, '.github', 'actions', 'deps'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'frozen-app' }));
+  fs.writeFileSync(
+    path.join(dir, 'Dockerfile'),
+    [
+      'FROM node:24-alpine',
+      'RUN pnpm install --frozen-lockfile && \\',
+      '    pnpm install --frozen-lockfile=true',
+      'RUN pnpm i --frozen-lockfile=false',
+      'RUN pnpm install --no-frozen-lockfile',
+      '',
+    ].join('\n')
+  );
+  fs.writeFileSync(
+    path.join(dir, '.github', 'workflows', 'ci.yml'),
+    [
+      'name: CI',
+      'on: push',
+      'jobs:',
+      '  build:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - name: Safe',
+      '        run: pnpm install --frozen-lockfile',
+      '      - name: Broken',
+      '        run: pnpm install --frozen-lockfile false',
+      '',
+    ].join('\n')
+  );
+  fs.writeFileSync(
+    path.join(dir, '.github', 'actions', 'deps', 'action.yml'),
+    [
+      'name: Deps',
+      'runs:',
+      '  using: composite',
+      '  steps:',
+      '    - name: Install',
+      '      shell: bash',
+      '      run: pnpm install --frozen-lockfile=false',
+      '',
+    ].join('\n')
+  );
+
+  const result = scan({ dir });
+  const frozenFails = byRule(result.fail, RULES.PNPM12_FROZEN_LOCKFILE_VALUE);
+  assert.equal(frozenFails.length, 4, shorts(frozenFails));
+
+  const wf = frozenFails.find((f) => f.file === '.github/workflows/ci.yml');
+  assert.equal(wf.line, 10);
+  assert.match(wf.message, /pnpm install --no-frozen-lockfile/);
+
+  const docker = frozenFails.filter((f) => f.file === 'Dockerfile');
+  assert.deepEqual(docker.map((f) => f.line), [3, 4]);
+  assert.match(docker[0].message, /pnpm install --frozen-lockfile/);
+  assert.match(docker[1].message, /pnpm install --no-frozen-lockfile/);
+
+  const action = frozenFails.find((f) => f.file === '.github/actions/deps/action.yml');
+  assert.equal(action.line, 7);
+
+  // --ignore suppresses it and --fix leaves it untouched.
+  const suppressed = scan({ dir, ignore: RULES.PNPM12_FROZEN_LOCKFILE_VALUE });
+  assert.equal(suppressed.exitCode, 0);
+  assert.equal(suppressed.suppressed, 4);
+
+  const fixResult = applyFixes(result, { rootDir: dir, dryRun: true });
+  assert.equal(fixResult.changed.length, 0);
+  assert.equal(fixResult.unfixable.length, 4);
+});
+
+test('pnpm 12.15 workspace settings snapshot recognises all new keys and normalises kebab-case', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+
+  assert.equal(SNAPSHOT_DATE, '2026-10-21');
+  assert.equal(SNAPSHOT_PNPM_VERSION, '12.15.0');
+
+  assert.deepEqual(KNOWN_SETTINGS, [...new Set(KNOWN_SETTINGS)].sort());
+  assert.deepEqual(REFUSED_SETTINGS, [...new Set(REFUSED_SETTINGS)].sort());
+
+  for (const key of [
+    'addMissingPeerTypes',
+    'autoDedupe',
+    'bootConfig',
+    'forceIgnoresPlatform',
+    'include',
+    'lockfile',
+    'maxTarballUnpackedSize',
+    'modulesDirsByProjectName',
+    'nodeLinker',
+    'nodePackageMap',
+    'permissions',
+    'publishWaitTimeout',
+    'remoteCache',
+    'saveTypes',
+    'sideEffectsCache',
+    'skills',
+    'storeIndexFormat',
+    'auto-dedupe',
+    'add-missing-peer-types',
+    'store-index-format',
+  ]) {
+    assert.ok(isKnownSetting(key), `expected ${key} to be recognised`);
+  }
+
+  assert.ok(isRefusedSetting('macosBackup'));
+  assert.equal(toCamelCase('--save-catalog-name'), 'saveCatalogName');
+  assert.equal(toCamelCase('sha512'), 'sha512');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-v1215-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.writeFileSync(
+    path.join(dir, 'package.json'),
+    JSON.stringify({ name: 'v1215', packageManager: 'pnpm@12.15.0' }, null, 2)
+  );
+  fs.writeFileSync(
+    path.join(dir, 'pnpm-workspace.yaml'),
+    [
+      'packages:',
+      '  - packages/*',
+      'autoDedupe: true',
+      'include:',
+      '  - packages/config.yaml',
+      'permissions:',
+      '  esbuild:',
+      '    build: true',
+      'addMissingPeerTypes: true',
+      'storeIndexFormat: files',
+      'bootConfig:',
+      '  minimumReleaseAge: 1440',
+      'remoteCache:',
+      '  org: acme',
+      'lockfile:',
+      '  integrityTarget: tar',
+      '  includeResolutionSettings: true',
+      'nodeLinker:',
+      '  type: isolated',
+      'sideEffectsCache:',
+      '  exclude:',
+      '    - husky',
+      '',
+    ].join('\n')
+  );
+
+  const result = scan({ dir });
+  assert.deepEqual(result.fail, [], shorts(result.fail));
+  assert.deepEqual(result.warn, [], shorts(result.warn));
+  assert.equal(result.exitCode, 0);
 });

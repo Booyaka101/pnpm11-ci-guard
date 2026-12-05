@@ -16,6 +16,8 @@ const {
   isUnsupportedGlobalInstall,
   usesRemovedResolutionOnly,
   resolutionOnlyFinding,
+  usesExplicitFrozenLockfileValue,
+  frozenLockfileFinding,
   shadowedBuiltinCall,
 } = require('./pnpm-commands.js');
 
@@ -125,6 +127,11 @@ function checkWorkflows({ rootDir, workflows, actions = [] }) {
 
         if (usesRemovedResolutionOnly(invocation)) {
           findings.push(resolutionOnlyFinding({ file, line, context }));
+        }
+
+        const frozenValue = usesExplicitFrozenLockfileValue(invocation);
+        if (frozenValue) {
+          findings.push(frozenLockfileFinding({ file, line, context, ...frozenValue }));
         }
 
         const builtin = shadowedBuiltinCall(invocation);

@@ -10,6 +10,8 @@ const {
   isUnsupportedGlobalInstall,
   usesRemovedResolutionOnly,
   resolutionOnlyFinding,
+  usesExplicitFrozenLockfileValue,
+  frozenLockfileFinding,
   shadowedBuiltinCall,
 } = require('./pnpm-commands.js');
 
@@ -104,6 +106,11 @@ function checkDockerfiles({ rootDir, dockerfiles, hasWorkspaceYaml, hasBuildAppr
           findings.push(resolutionOnlyFinding({ file, line, context: 'RUN' }));
         }
 
+        const frozenValue = usesExplicitFrozenLockfileValue(invocation);
+        if (frozenValue) {
+          findings.push(frozenLockfileFinding({ file, line, context: 'RUN', ...frozenValue }));
+        }
+
         const builtin = shadowedBuiltinCall(invocation);
         if (builtin) builtinCalls.push({ file, line, name: builtin, segment: invocation.segment });
 
@@ -164,6 +171,11 @@ function checkDockerfiles({ rootDir, dockerfiles, hasWorkspaceYaml, hasBuildAppr
 
 /** Find the physical line a shell segment sits on within a multi-line RUN. */
 function locateSegmentLine(instruction, invocation) {
+  if (invocation.segment) {
+    for (const part of instruction.physicalLines) {
+      if (part.text.includes(invocation.segment)) return part.line;
+    }
+  }
   const needle = invocation.subcommand
     ? `pnpm ${invocation.subcommand}`
     : 'pnpm';

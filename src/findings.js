@@ -13,6 +13,7 @@ const RULES = {
   DOCKER_MISSING_CI_ENV: 'docker-missing-ci-env',
   UNREADABLE_INPUT: 'unreadable-input',
   PNPM12_RESOLUTION_ONLY: 'pnpm12-resolution-only',
+  PNPM12_FROZEN_LOCKFILE_VALUE: 'pnpm12-frozen-lockfile-value',
   PNPM12_UNKNOWN_WORKSPACE_SETTING: 'pnpm12-unknown-workspace-setting',
   PNPM12_SSH_GIT_DEPENDENCY: 'pnpm12-ssh-git-dependency',
 };

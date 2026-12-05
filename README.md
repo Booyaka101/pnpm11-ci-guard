@@ -9,8 +9,8 @@ workflows, where the official `pnpm-v10-to-v11` codemod never looks.
 None of these throw. `pnpm install` exits 0, the image builds, the workflow goes
 green, and your configuration is silently not being used.
 
-Since 1.3.0 it also checks the [v11 → v12 hop](#the-v11--v12-hop), including the one
-change in pnpm 12 that stops a build outright.
+Since 1.3.0 it also checks the [v11 → v12 hop](#the-v11--v12-hop), including CLI syntax
+changes in pnpm 12 that stop a build outright.
 
 ```
 === FAIL ===
@@ -158,6 +158,7 @@ And for the v11 → v12 hop:
 | Rule id | Sev | What it catches |
 | --- | --- | --- |
 | `pnpm12-resolution-only` | FAIL | `pnpm install --resolution-only` in a `RUN` line or a workflow `run:` block. pnpm 12 rejects the flag. |
+| `pnpm12-frozen-lockfile-value` | FAIL | `pnpm install --frozen-lockfile false\|true` or `=false\|=true`. pnpm 12 rejects separate boolean values, and 12.0-12.3 rejected `=`. |
 | `pnpm12-unknown-workspace-setting` | FAIL / WARN | A top-level key in `pnpm-workspace.yaml` that is not a pnpm setting. FAIL when package.json pins pnpm. |
 | `pnpm12-ssh-git-dependency` | WARN | A dependency reached over `git+ssh://` on GitHub, GitLab or Bitbucket. pnpm 12 resolves it over HTTPS. |
 
@@ -197,8 +198,8 @@ authentication, so it is exempt everywhere, and `--fix` will not touch it.
 ## The v11 → v12 hop
 
 pnpm 12 is a rewrite in Rust and keeps the commands, flags, settings and lockfile
-format of pnpm 11. Seven things differ, and three of them are visible in a Dockerfile,
-a workflow or a manifest.
+format of pnpm 11. Eight things differ, and four of them are visible in a Dockerfile,
+a workflow, a composite action or a manifest.
 
 ### `pnpm install --resolution-only` is gone
 
@@ -212,10 +213,22 @@ pnpm 12 does not implement the flag and rejects the whole command:
 error: unexpected argument '--resolution-only' found
 ```
 
-The step exits non-zero, so this is the one pnpm 12 change that stops a build instead
-of quietly changing a result. `pnpm peers check` replaces it: it reads the peer
-dependency issues out of the lockfile, so it needs neither a re-resolution nor an
-install.
+The step exits non-zero, so this change stops a build instead of quietly changing a
+result. `pnpm peers check` replaces it: it reads the peer dependency issues out of the
+lockfile, so it needs neither a re-resolution nor an install.
+
+### Explicit boolean values on `--frozen-lockfile`
+
+```yaml
+- run: pnpm install --frozen-lockfile false
+```
+
+pnpm 12 drops separate value arguments on boolean flags, so `--frozen-lockfile false`
+and `--frozen-lockfile true` exit non-zero (`error: unexpected argument '--frozen-lockfile' found`
+on install). pnpm 12.0 through 12.3 also rejected `--frozen-lockfile=false` and
+`--frozen-lockfile=true` before 12.4 added inline `=` rewriting. Use
+`pnpm install --no-frozen-lockfile` for `false` and bare `pnpm install --frozen-lockfile`
+for `true`.
 
 ### An unrecognized `pnpm-workspace.yaml` setting is now reported
 
@@ -407,7 +420,7 @@ npx pnpm11-ci-guard --dir examples/v12-project      # 3 fail, 1 warn → exit 1
   that shells out indirectly is invisible to it.
 - **Only the top-level keys of `pnpm-workspace.yaml` are checked.** Their values are
   not validated, and nested keys are not looked at.
-- **The known-setting list is a snapshot**, taken on 2026-09-21 against pnpm 12.5.1.
+- **The known-setting list is a snapshot**, taken on 2026-10-21 against pnpm 12.15.0.
   A setting added by a later pnpm is unknown to this tool, which is exactly why a key
   that is not a near-miss of a known one is never more than a warning.
 - **`--fix` does not migrate the `pnpm` field.** pnpm's codemod already does that
@@ -418,7 +431,7 @@ npx pnpm11-ci-guard --dir examples/v12-project      # 3 fail, 1 warn → exit 1
 ```bash
 npm install
 npm run build     # regenerate the self-contained dist/action.js
-npm test          # node --test — 108 tests, no test-framework dependency
+npm test          # node --test — 136 tests, no test-framework dependency
 ```
 
 `dist/action.js` is a committed build artifact. A test asserts it is byte-identical
@@ -446,6 +459,7 @@ MIT © Booyaka101
 - [pnpm v11.0 release notes](https://pnpm.io/blog/releases/11.0) — the breaking changes
 - [pnpm 11.6 release notes](https://pnpm.io/blog/releases/11.6) — URL-scoped registry auth env vars
 - [`pnpm-v10-to-v11` codemod](https://app.codemod.com/registry/pnpm-v10-to-v11) — run this too; it covers what this tool does not
-- [What's different in pnpm 12](https://pnpm.io/blog/whats-different-in-pnpm-12) — the removed flag and the git dependency change
+- [What's different in pnpm 12](https://pnpm.io/blog/whats-different-in-pnpm-12) — removed CLI forms and the git dependency change
 - [pnpm v12.0 release notes](https://pnpm.io/blog/releases/12.0) — unrecognized workspace settings
+- [pnpm v12.15.0 release notes](https://pnpm.io/blog/releases/12.15.0) — `include` delegation, `bootConfig`, and `lockfile.integrityTarget`
 - [4 pitfalls migrating pnpm v10 → v11 in Docker/CI](https://dev.classmethod.jp/en/articles/pnpm-v10-to-v11-migration-docker-ci/)
