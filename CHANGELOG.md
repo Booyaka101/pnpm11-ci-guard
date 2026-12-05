@@ -3,6 +3,37 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-05
+
+### Added
+
+- **`pnpm12-frozen-lockfile-value` (FAIL).** Flags `pnpm install --frozen-lockfile false`,
+  `--frozen-lockfile true`, `--frozen-lockfile=false`, and `--frozen-lockfile=true` in
+  Dockerfile `RUN` lines, workflow `run:` blocks, and local composite actions. Recommends
+  `pnpm install --no-frozen-lockfile` for `false` and bare `pnpm install --frozen-lockfile`
+  for `true`.
+- **pnpm 12.15.0 workspace settings snapshot.** Updated `src/pnpm-settings.js` to
+  2026-10-21 (`pnpm 12.15.0`), adding `addMissingPeerTypes`, `autoDedupe`, `bootConfig`,
+  `forceIgnoresPlatform`, `include`, `macosBackup`, `maxTarballUnpackedSize`,
+  `modulesDirsByProjectName`, `nodePackageMap`, `permissions`, `publishWaitTimeout`,
+  `remoteCache`, `saveTypes`, `skills`, and `storeIndexFormat`.
+
+### Fixed
+
+- `parsePnpmInvocation` and `splitSegments` now collapse backslash line continuations in
+  workflow `run:` blocks, skip leading inline env assignments and `env` prefixes before
+  `pnpm`, and consume a `true`/`false` literal immediately after `--frozen-lockfile` instead
+  of treating it as a subcommand or package argument, while preserving bare
+  `--frozen-lockfile`, `--filter false`, and arguments past `--`.
+- `yamlSource.runLine` falls back to matching whitespace-normalized tokens across
+  backslash continuations in block scalars so multi-line workflow commands report their
+  starting line.
+- `locateSegmentLine` in `check-dockerfiles.js` advances a per-`RUN` physical-line cursor
+  and matches `invocation.segment` first, fixing line reporting when a multi-line `RUN`
+  chain calls `pnpm install` more than once.
+- `toCamelCase` in `src/pnpm-settings.js` preserves digits in setting names instead of
+  dropping them.
+
 ## [1.4.0] - 2026-11-01
 
 ### Added

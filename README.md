@@ -431,7 +431,7 @@ npx pnpm11-ci-guard --dir examples/v12-project      # 3 fail, 1 warn → exit 1
 ```bash
 npm install
 npm run build     # regenerate the self-contained dist/action.js
-npm test          # node --test — 136 tests, no test-framework dependency
+npm test          # node --test: 137 tests, no test-framework dependency
 ```
 
 `dist/action.js` is a committed build artifact. A test asserts it is byte-identical
@@ -459,7 +459,7 @@ MIT © Booyaka101
 - [pnpm v11.0 release notes](https://pnpm.io/blog/releases/11.0) — the breaking changes
 - [pnpm 11.6 release notes](https://pnpm.io/blog/releases/11.6) — URL-scoped registry auth env vars
 - [`pnpm-v10-to-v11` codemod](https://app.codemod.com/registry/pnpm-v10-to-v11) — run this too; it covers what this tool does not
-- [What's different in pnpm 12](https://pnpm.io/blog/whats-different-in-pnpm-12) — removed CLI forms and the git dependency change
+- [What's different in pnpm 12](https://pnpm.io/blog/whats-different-in-pnpm-12): removed CLI forms and the git dependency change
 - [pnpm v12.0 release notes](https://pnpm.io/blog/releases/12.0) — unrecognized workspace settings
 - [pnpm v12.15.0 release notes](https://pnpm.io/blog/releases/12.15.0): `include` delegation, `bootConfig`, and `lockfile.integrityTarget`
 - [4 pitfalls migrating pnpm v10 → v11 in Docker/CI](https://dev.classmethod.jp/en/articles/pnpm-v10-to-v11-migration-docker-ci/)
