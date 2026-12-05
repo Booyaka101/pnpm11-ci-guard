@@ -40,6 +40,7 @@ const VALUE_FLAGS = new Set([
 /** Split a shell command into independently-executed segments. */
 function splitSegments(command) {
   return String(command)
+    .replace(/\\\r?\n/g, ' ')
     .split(/&&|\|\||[;\n|]/)
     .map((s) => s.trim())
     .filter(Boolean);
@@ -72,6 +73,12 @@ function parsePnpmInvocation(segment) {
 
   // Skip Docker RUN-level flags such as --mount=type=cache,...
   while (i < tokens.length && tokens[i].startsWith('--mount')) i += 1;
+  // Skip leading inline env assignments and an optional `env` prefix (e.g. `CI=true pnpm ...`).
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i += 1;
+  if (tokens[i] === 'env') {
+    i += 1;
+    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i += 1;
+  }
   // Skip `corepack` / `npx` style prefixes.
   if (tokens[i] === 'corepack') i += 1;
 

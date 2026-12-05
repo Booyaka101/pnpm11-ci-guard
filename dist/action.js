@@ -4382,6 +4382,7 @@ const VALUE_FLAGS = new Set([
 /** Split a shell command into independently-executed segments. */
 function splitSegments(command) {
   return String(command)
+    .replace(/\\\r?\n/g, ' ')
     .split(/&&|\|\||[;\n|]/)
     .map((s) => s.trim())
     .filter(Boolean);
@@ -4414,6 +4415,12 @@ function parsePnpmInvocation(segment) {
 
   // Skip Docker RUN-level flags such as --mount=type=cache,...
   while (i < tokens.length && tokens[i].startsWith('--mount')) i += 1;
+  // Skip leading inline env assignments and an optional `env` prefix (e.g. `CI=true pnpm ...`).
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i += 1;
+  if (tokens[i] === 'env') {
+    i += 1;
+    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i += 1;
+  }
   // Skip `corepack` / `npx` style prefixes.
   if (tokens[i] === 'corepack') i += 1;
 
@@ -4876,8 +4883,12 @@ function checkDockerfiles({ rootDir, dockerfiles, hasWorkspaceYaml, hasBuildAppr
       // Strip the RUN keyword so the parser sees the shell command itself.
       const shell = instruction.text.replace(/^[A-Za-z]+\s*/, '');
 
+      let searchFrom = 0;
+
       for (const invocation of findPnpmInvocations(shell)) {
-        const line = locateSegmentLine(instruction, invocation);
+        const located = locateSegmentLine(instruction, invocation, searchFrom);
+        const line = located.line;
+        searchFrom = located.nextIndex;
 
         if (isUnsupportedGlobalInstall(invocation)) {
           findings.push(
@@ -4965,22 +4976,20 @@ function checkDockerfiles({ rootDir, dockerfiles, hasWorkspaceYaml, hasBuildAppr
 }
 
 /** Find the physical line a shell segment sits on within a multi-line RUN. */
-function locateSegmentLine(instruction, invocation) {
-  if (invocation.segment) {
-    for (const part of instruction.physicalLines) {
-      if (part.text.includes(invocation.segment)) return part.line;
+function locateSegmentLine(instruction, invocation, fromIndex = 0) {
+  const parts = instruction.physicalLines;
+  const needle = invocation.subcommand ? `pnpm ${invocation.subcommand}` : 'pnpm';
+  const candidates = invocation.segment ? [invocation.segment, needle, 'pnpm'] : [needle, 'pnpm'];
+
+  for (const target of candidates) {
+    for (let idx = fromIndex; idx < parts.length; idx += 1) {
+      const pos = parts[idx].text.indexOf(target);
+      if (pos === -1) continue;
+      const hasMoreOnLine = parts[idx].text.indexOf('pnpm', pos + target.length) !== -1;
+      return { line: parts[idx].line, nextIndex: hasMoreOnLine ? idx : idx + 1 };
     }
   }
-  const needle = invocation.subcommand
-    ? `pnpm ${invocation.subcommand}`
-    : 'pnpm';
-  for (const part of instruction.physicalLines) {
-    if (part.text.includes(needle)) return part.line;
-  }
-  for (const part of instruction.physicalLines) {
-    if (part.text.includes('pnpm')) return part.line;
-  }
-  return instruction.startLine;
+  return { line: instruction.startLine, nextIndex: fromIndex };
 }
 
 /**
@@ -5299,8 +5308,23 @@ function yamlSource(source) {
       if (!node || node.event.type !== yaml.EVENT_ID.SCALAR) return null;
       const { valueStart, valueEnd } = node.event;
       const raw = source.slice(valueStart, valueEnd);
-      const offset = raw.indexOf(invocation.segment, runOffsets.get(node) || 0);
-      if (offset >= 0) runOffsets.set(node, offset + invocation.segment.length);
+      const start = runOffsets.get(node) || 0;
+      let offset = raw.indexOf(invocation.segment, start);
+      let matchedLength = invocation.segment.length;
+      if (offset < 0) {
+        const parts = invocation.segment.trim().split(/\s+/).filter(Boolean);
+        if (parts.length > 0) {
+          const pattern = parts
+            .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+            .join('(?:\\s|\\\\\\r?\\n)+');
+          const match = new RegExp(pattern).exec(raw.slice(start));
+          if (match) {
+            offset = start + match.index;
+            matchedLength = match[0].length;
+          }
+        }
+      }
+      if (offset >= 0) runOffsets.set(node, offset + matchedLength);
       return lineAt(valueStart + (offset < 0 ? 0 : offset));
     },
   };

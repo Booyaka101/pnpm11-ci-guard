@@ -657,3 +657,77 @@ test('pnpm 12.15 workspace settings snapshot recognises all new keys and normali
   assert.deepEqual(result.warn, [], shorts(result.warn));
   assert.equal(result.exitCode, 0);
 });
+
+test('inline env prefixes and backslash-continued workflow and Dockerfile commands resolve accurately', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+
+  assert.deepEqual(
+    usesExplicitFrozenLockfileValue(parsePnpmInvocation('CI=true pnpm install --frozen-lockfile false')),
+    { raw: '--frozen-lockfile false', value: 'false' }
+  );
+  assert.deepEqual(
+    usesExplicitFrozenLockfileValue(
+      parsePnpmInvocation('env NODE_ENV=production corepack pnpm i --frozen-lockfile=true')
+    ),
+    { raw: '--frozen-lockfile=true', value: 'true' }
+  );
+  assert.equal(
+    usesExplicitFrozenLockfileValue(parsePnpmInvocation('CI=true pnpm install --frozen-lockfile')),
+    null
+  );
+  assert.equal(parsePnpmInvocation('FOO=pnpm echo hi'), null);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-cont-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(dir, '.github', 'workflows'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'cont-app' }));
+  fs.writeFileSync(
+    path.join(dir, '.github', 'workflows', 'ci.yml'),
+    [
+      'name: CI',
+      'on: push',
+      'jobs:',
+      '  build:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - name: Multi-line',
+      '        run: |',
+      '          pnpm install \\',
+      '            --frozen-lockfile false',
+      '          pnpm install \\',
+      '            --resolution-only',
+      '',
+    ].join('\n')
+  );
+  fs.writeFileSync(
+    path.join(dir, 'Dockerfile'),
+    [
+      'FROM node:24-alpine',
+      'RUN pnpm install --frozen-lockfile && \\',
+      '    pnpm install \\',
+      '    --frozen-lockfile false',
+      '',
+    ].join('\n')
+  );
+
+  const result = scan({ dir });
+  const wfFrozen = byRule(result.fail, RULES.PNPM12_FROZEN_LOCKFILE_VALUE).find(
+    (f) => f.file === '.github/workflows/ci.yml'
+  );
+  assert.ok(wfFrozen);
+  assert.equal(wfFrozen.line, 9);
+
+  const wfRes = byRule(result.fail, RULES.PNPM12_RESOLUTION_ONLY).find(
+    (f) => f.file === '.github/workflows/ci.yml'
+  );
+  assert.ok(wfRes);
+  assert.equal(wfRes.line, 11);
+
+  const dockerFrozen = byRule(result.fail, RULES.PNPM12_FROZEN_LOCKFILE_VALUE).find(
+    (f) => f.file === 'Dockerfile'
+  );
+  assert.ok(dockerFrozen);
+  assert.equal(dockerFrozen.line, 3);
+});

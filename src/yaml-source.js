@@ -73,8 +73,23 @@ function yamlSource(source) {
       if (!node || node.event.type !== yaml.EVENT_ID.SCALAR) return null;
       const { valueStart, valueEnd } = node.event;
       const raw = source.slice(valueStart, valueEnd);
-      const offset = raw.indexOf(invocation.segment, runOffsets.get(node) || 0);
-      if (offset >= 0) runOffsets.set(node, offset + invocation.segment.length);
+      const start = runOffsets.get(node) || 0;
+      let offset = raw.indexOf(invocation.segment, start);
+      let matchedLength = invocation.segment.length;
+      if (offset < 0) {
+        const parts = invocation.segment.trim().split(/\s+/).filter(Boolean);
+        if (parts.length > 0) {
+          const pattern = parts
+            .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+            .join('(?:\\s|\\\\\\r?\\n)+');
+          const match = new RegExp(pattern).exec(raw.slice(start));
+          if (match) {
+            offset = start + match.index;
+            matchedLength = match[0].length;
+          }
+        }
+      }
+      if (offset >= 0) runOffsets.set(node, offset + matchedLength);
       return lineAt(valueStart + (offset < 0 ? 0 : offset));
     },
   };
