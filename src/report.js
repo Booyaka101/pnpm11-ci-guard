@@ -5,6 +5,8 @@
  * caller passes in. Keeps the output identical between the CLI and the Action.
  */
 
+const { formatSarif } = require('./sarif.js');
+
 const ESCAPE = String.fromCharCode(27);
 
 const COLORS = {
@@ -53,7 +55,7 @@ function formatText(result, opts = {}) {
   }
   out.push(
     paint(
-      '  Docs: https://pnpm.io/blog/releases/11.0 and https://pnpm.io/blog/whats-different-in-pnpm-12',
+      '  Docs: https://pnpm.io/blog/releases/11.0, https://pnpm.io/blog/whats-different-in-pnpm-12, and https://pnpm.io/blog/releases/12.28.0',
       'dim',
       color
     )
@@ -123,7 +125,7 @@ function formatMarkdown(result) {
   md.push('');
 
   if (result.fail.length === 0 && result.warn.length === 0) {
-    md.push('No pnpm v11 silent-failure patterns detected, and nothing that breaks on v12.');
+    md.push('No pnpm v11 silent-failure patterns detected, and nothing that breaks on v12 or v13.');
     return md.join('\n');
   }
 
@@ -135,8 +137,9 @@ function formatMarkdown(result) {
   }
   md.push('');
   md.push(
-    'Reference: <https://pnpm.io/blog/releases/11.0> and ' +
-      '<https://pnpm.io/blog/whats-different-in-pnpm-12>'
+    'Reference: <https://pnpm.io/blog/releases/11.0>, ' +
+      '<https://pnpm.io/blog/whats-different-in-pnpm-12>, and ' +
+      '<https://pnpm.io/blog/releases/12.28.0>'
   );
   return md.join('\n');
 }
@@ -150,4 +153,4 @@ function escapeCell(value) {
     .replace(/\r?\n/g, ' ');
 }
 
-module.exports = { formatText, formatJson, formatAnnotations, formatMarkdown, COLORS };
+module.exports = { formatText, formatJson, formatSarif, formatAnnotations, formatMarkdown, COLORS };

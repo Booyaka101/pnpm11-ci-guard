@@ -1,13 +1,11 @@
 packages:
   - 'packages/*'
 
-# Migrated out of package.json's "pnpm" field, which pnpm v11 ignores.
+# Migrated out of package.json's "pnpm" field, which pnpm v11 ignores,
+# and using pnpm 13-ready overrides / allowBuilds instead of peerDependencyRules.
 overrides:
-  semver@<7.5.2: '>=7.5.2'
+  'semver@<7.5.2': '>=7.5.2'
+  'react:peer': '-'
 
-peerDependencyRules:
-  ignoreMissing:
-    - react
-
-onlyBuiltDependencies:
-  - sharp
+allowBuilds:
+  sharp: true

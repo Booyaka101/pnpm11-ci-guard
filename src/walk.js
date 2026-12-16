@@ -61,7 +61,7 @@ function isWorkflowsDir(relDir) {
  *
  * @param {string} rootDir absolute path to scan
  * @param {{ignoreDirs?: Set<string>}} [opts]
- * @returns {{dockerfiles: string[], workflows: string[], actions: string[], packageJsons: string[], errors: {path: string, message: string}[]}}
+ * @returns {{dockerfiles: string[], workflows: string[], actions: string[], packageJsons: string[], npmrcFiles: string[], errors: {path: string, message: string}[]}}
  */
 function walkProject(rootDir, opts = {}) {
   const ignored = opts.ignoreDirs || DEFAULT_IGNORED_DIRS;
@@ -69,6 +69,7 @@ function walkProject(rootDir, opts = {}) {
   const workflows = [];
   const actions = [];
   const packageJsons = [];
+  const npmrcFiles = [];
   const errors = [];
 
   /** @type {{abs: string, depth: number}[]} */
@@ -126,6 +127,8 @@ function walkProject(rootDir, opts = {}) {
         workflows.push(childAbs);
       } else if (entry.name === 'action.yml' || entry.name === 'action.yaml') {
         actions.push(childAbs);
+      } else if (entry.name === '.npmrc' || entry.name === 'auth.ini') {
+        npmrcFiles.push(childAbs);
       }
     }
   }
@@ -134,7 +137,8 @@ function walkProject(rootDir, opts = {}) {
   workflows.sort();
   actions.sort();
   packageJsons.sort();
-  return { dockerfiles, workflows, actions, packageJsons, errors };
+  npmrcFiles.sort();
+  return { dockerfiles, workflows, actions, packageJsons, npmrcFiles, errors };
 }
 
 function describeFsError(err) {

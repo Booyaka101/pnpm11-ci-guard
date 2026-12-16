@@ -10,7 +10,11 @@ None of these throw. `pnpm install` exits 0, the image builds, the workflow goes
 green, and your configuration is silently not being used.
 
 Since 1.3.0 it also checks the [v11 → v12 hop](#the-v11--v12-hop), including CLI syntax
-changes in pnpm 12 that stop a build outright.
+changes in pnpm 12 that stop a build outright, and since 1.6.0 it checks
+[v12.28+ to v13 readiness](#the-v1228-to-v13-hop) (deprecated workspace keys,
+`lockfile.format: v9`, `$`-prefixed overrides, removed `pnpm env` and CLI flags,
+unscoped `.npmrc`/`auth.ini` auth keys, and discontinued `@pnpm/exe` references),
+with `--sarif` output for GitHub Code Scanning.
 
 ```
 === FAIL ===
@@ -113,7 +117,8 @@ working tree and read `git diff`.
 | `--fix` | off | Apply safe fixes, then report the remainder. |
 | `--fix-dry-run` | off | Show what `--fix` would do, without writing. |
 | `--ignore <rules>` | — | Comma-separated rule ids to suppress. |
-| `--json` | off | `{ fail: [...], warn: [...] }` plus context. |
+| `--json` | off | `{ fail: [...], warn: [...] }` plus context. Cannot be combined with `--sarif`. |
+| `--sarif` | off | SARIF 2.1.0 JSON for GitHub Code Scanning. Cannot be combined with `--json`. |
 | `--no-color` / `--color` | auto | `NO_COLOR` honoured. |
 | `-h`/`--help`, `-v`/`--version` | | |
 
@@ -157,10 +162,22 @@ And for the v11 → v12 hop:
 
 | Rule id | Sev | What it catches |
 | --- | --- | --- |
-| `pnpm12-resolution-only` | FAIL | `pnpm install --resolution-only` in a `RUN` line or a workflow `run:` block. pnpm 12 rejects the flag. |
-| `pnpm12-frozen-lockfile-value` | FAIL | `pnpm install --frozen-lockfile false\|true` or `=false\|=true`. pnpm 12 rejects separate boolean values, and 12.0-12.3 rejected `=`. |
+| `pnpm12-resolution-only` | FAIL | `pnpm install --resolution-only` in a Dockerfile `RUN`, workflow/action `run:` block, or `package.json#scripts`. pnpm 12 rejects the flag. |
+| `pnpm12-frozen-lockfile-value` | FAIL | `pnpm install --frozen-lockfile false\|true` or `=false\|=true` in Dockerfiles, workflows/actions, or `package.json#scripts`. pnpm 12 rejects separate boolean values, and 12.0-12.3 rejected `=`. |
 | `pnpm12-unknown-workspace-setting` | FAIL / WARN | A top-level key in `pnpm-workspace.yaml` that is not a pnpm setting. FAIL when package.json pins pnpm. |
 | `pnpm12-ssh-git-dependency` | WARN | A dependency reached over `git+ssh://` on GitHub, GitLab or Bitbucket. pnpm 12 resolves it over HTTPS. |
+
+And for v12.28+ to v13 readiness:
+
+| Rule id | Sev | What it catches |
+| --- | --- | --- |
+| `pnpm13-deprecated-workspace-setting` | FAIL / WARN | One of the 16 workspace keys deprecated in pnpm 12.28 and removed in pnpm 13. FAIL when pinned to `>=13`, WARN otherwise. |
+| `pnpm13-discontinued-exe` | FAIL / WARN | Discontinued `@pnpm/exe` in `packageManager`, `devEngines`, dependencies, `package.json#scripts`, Dockerfiles, or CI workflows. FAIL on `>=13`, WARN otherwise. |
+| `pnpm13-lockfile-v9` | FAIL / WARN | `lockfile.format: v9` in `pnpm-workspace.yaml`, which fails in pnpm 13. FAIL on `>=13`, WARN otherwise. |
+| `pnpm13-override-version-ref` | FAIL / WARN | `overrides` value starting with `$` (flat or structured `overrides.rules`) fails in pnpm 13 with `ERR_PNPM_OVERRIDE_VERSION_REFERENCE`. FAIL on `>=13`, WARN otherwise. |
+| `pnpm13-removed-env-command` | FAIL / WARN | `pnpm env` in Dockerfiles, workflows, composite actions, or `package.json#scripts` fails in pnpm 13 with `ERR_PNPM_ENV_REMOVED`. FAIL on `>=13`, WARN otherwise. |
+| `pnpm13-removed-cli-flag` | FAIL / WARN | `--node-experimental-package-map` or `--side-effects-cache-readonly` in Dockerfiles, workflows, composite actions, or `package.json#scripts`. FAIL on `>=13`, WARN otherwise. |
+| `pnpm13-unscoped-npmrc-auth` | FAIL / WARN | Unscoped `_authToken`, `_auth`, `username`, `_password`, `tokenHelper`, `cert`, or `key` in `.npmrc` or `auth.ini` (`ERR_PNPM_UNSCOPED_AUTH`). FAIL on `>=13`, WARN otherwise. |
 
 Suppress any of them with `--ignore <rule-id>`.
 
@@ -280,6 +297,85 @@ does, not just how it is spelled, and inserting a `git config` line into someone
 image is not a mechanical edit. Both are reported under **NEEDS A HUMAN** with the
 exact replacement to paste.
 
+## The v12.28+ to v13 hop
+
+pnpm 12.28.0 (2026-12-07) started warning on 16 top-level settings in
+`pnpm-workspace.yaml` that pnpm 13 (13.0.0-alpha.0, 2026-12-11) stops reading and rejects
+with `ERR_PNPM_UNRECOGNIZED_WORKSPACE_SETTINGS`, alongside discontinuing `@pnpm/exe`.
+
+### Deprecated `pnpm-workspace.yaml` settings
+
+Each of the 16 deprecated keys maps to its pnpm 13 replacement:
+
+| Deprecated key | pnpm 13 replacement |
+| --- | --- |
+| `enableGlobalVirtualStore` | `virtualStoreType` (`global` or `project`) |
+| `catalogPrune`, `cleanupUnusedCatalogs` | `catalog.unused: prune` with packages under `catalog.entries` |
+| `warnUnusedOverrides` | `overrides.unused` with selectors under `overrides.rules` |
+| `namedRegistries` | `prefix` inside `registries` |
+| `auditLevel` | `audit.level` |
+| `auditConfig` | `audit` (move `ignoreGhsas` to `audit.ignore`) |
+| `updateConfig` | `update` (rename `ignoreDependencies` to `ignoreDeps`) |
+| `ignoredOptionalDependencies` | `overrides` with `":optional": "-"` (for example, `"fsevents:optional": "-"`) |
+| `peerDependencyRules` | `overrides` with `:peer` or updated peer config |
+| `dedupePeers`, `dedupePeerDependents`, `nodeExperimentalPackageMap`, `nodePackageMapType`, `registrySupportsTimeField`, `sideEffectsCacheReadonly` | Removed in pnpm 13 (use `lockfile.format: v13`, `nodePackageMap.mode`, `nodePackageMap.type`, `registries.*.supportsTimeField`, `sideEffectsCache.write: false`) |
+
+Both camelCase and kebab-case spellings are matched via `toCamelCase`, and findings never
+double-fire under `pnpm12-unknown-workspace-setting`. Severity follows the project's
+`packageManager` or `devEngines.packageManager` pin: `FAIL` when pinned to `>=13`
+(including prereleases like `13.0.0-alpha.0`), and `WARN` otherwise, noting that it warns
+in `>=12.28` and fails in `13.0.0`.
+
+When `package.json` still carries a legacy `pnpm` field, `package-json-pnpm-field` also
+checks those keys against the deprecation table so its fix guidance names the pnpm 13
+target (such as `overrides` or `registries`) instead of advising a verbatim copy.
+
+### Discontinued `@pnpm/exe`
+
+pnpm 13 no longer publishes `@pnpm/exe`. The regular `pnpm` package now ships the same
+standalone native executable with no Node.js dependency. `pnpm13-discontinued-exe` flags
+`@pnpm/exe` across `packageManager`, `devEngines`, `package.json` dependency maps and
+`scripts`, Dockerfile `ENV`/`ARG`/`RUN` instructions, and workflow/action `run:`, `env:`,
+and `with:` steps (while ignoring cleanup commands such as `npm uninstall -g @pnpm/exe`).
+
+### Lockfile format, `$` overrides, removed CLI commands/flags, and unscoped `.npmrc` auth
+
+pnpm 13.0.0-alpha.0 also turns five legacy migration hazards into hard errors. Each fires
+as `FAIL` when the repo pins pnpm `>=13`, and `WARN` otherwise:
+
+- **`pnpm13-lockfile-v9`**: flags `lockfile.format: v9` in `pnpm-workspace.yaml` (remove it
+  or migrate to `v13`).
+- **`pnpm13-override-version-ref`**: flags `$`-prefixed values in flat `overrides` or
+  structured `overrides.rules` (`ERR_PNPM_OVERRIDE_VERSION_REFERENCE`; define the version in
+  a catalog and reference it with `catalog:`).
+- **`pnpm13-removed-env-command`**: flags `pnpm env` in Dockerfiles, workflows, composite
+  actions, and `package.json#scripts` (`ERR_PNPM_ENV_REMOVED`; use
+  `pnpm runtime set node <version> -g`, `pnpm runtime unset node -g`, and
+  `pnpm view node versions`). Prefixes like `env CI=true pnpm install` and `pnpm run env`
+  are ignored.
+- **`pnpm13-removed-cli-flag`**: flags `--node-experimental-package-map` (use
+  `nodePackageMap.mode` in `pnpm-workspace.yaml`) and `--side-effects-cache-readonly` (use
+  `sideEffectsCache.write: false`) across Dockerfiles, workflows, composite actions, and
+  `package.json#scripts`, ignoring arguments after `--`.
+- **`pnpm13-unscoped-npmrc-auth`**: scans `.npmrc` and `auth.ini` files for unscoped
+  `_authToken`, `_auth`, `username`, `_password`, `tokenHelper`, `cert`, or `key` entries
+  (`ERR_PNPM_UNSCOPED_AUTH`) and suggests the registry-scoped form (for example,
+  `//registry.npmjs.org/:_authToken`, derived from any `registry=` line in the same file).
+  Secret values are never included in output, annotations, JSON, or SARIF.
+
+Real output on `examples/v13-project`:
+
+```
+=== FAIL ===
+  Dockerfile:4: @pnpm/exe@13.0.0-alpha.0 in RUN is discontinued in pnpm 13 (use `pnpm` instead)
+  package.json:11: @pnpm/exe@13.0.0-alpha.0 in devDependencies is discontinued in pnpm 13 (use `pnpm` instead)
+  pnpm-workspace.yaml:3: 'enableGlobalVirtualStore' is removed in pnpm 13 (use "virtualStoreType" ("global" or "project")) — ERR_PNPM_UNRECOGNIZED_WORKSPACE_SETTINGS
+  pnpm-workspace.yaml:4: 'ignoredOptionalDependencies' is removed in pnpm 13 (use "overrides" with ":optional": "-" ("fsevents:optional": "-")) — ERR_PNPM_UNRECOGNIZED_WORKSPACE_SETTINGS
+
+4 fail, 0 warn — scanned 1 Dockerfile(s), 0 workflow(s), 0 action manifest(s), 1 package.json file(s) (pnpm-workspace.yaml present).
+  Docs: https://pnpm.io/blog/releases/11.0, https://pnpm.io/blog/whats-different-in-pnpm-12, and https://pnpm.io/blog/releases/12.28.0
+```
+
 ## JSON output
 
 ```bash
@@ -317,13 +413,25 @@ npx pnpm11-ci-guard --json
 
 With `--fix`, a `fixed` object is added listing every edit and anything skipped.
 
+## SARIF 2.1.0 output
+
+```bash
+npx pnpm11-ci-guard --sarif > pnpm11-ci-guard.sarif
+```
+
+`--sarif` outputs a SARIF 2.1.0 log (`$schema: https://json.schemastore.org/sarif-2.1.0.json`)
+ready for `github/codeql-action/upload-sarif`. `FAIL` findings map to `level: "error"` and
+`WARN` findings map to `level: "warning"`, with normalized POSIX artifact URIs and rule
+descriptors for all 19 rules. `--sarif` cannot be combined with `--json`.
+
 ## Programmatic API
 
 ```js
-const { scan, formatText } = require('pnpm11-ci-guard');
+const { scan, formatText, formatSarif } = require('pnpm11-ci-guard');
 
 const result = scan({ dir: './my-app', mode: 'warn', ignore: ['docker-missing-ci-env'] });
 console.log(result.fail.length, result.warn.length);
+const sarifJson = formatSarif(result);
 ```
 
 `scan` throws a `ScanError` (`.code` of `NO_DIR`, `NOT_A_DIR`, `NO_ACCESS`,
@@ -391,13 +499,15 @@ repositories that do, found through code search:
 npx pnpm11-ci-guard --dir examples/broken-project   # 3 fail, 7 warn → exit 1
 npx pnpm11-ci-guard --dir examples/clean-project    # clean          → exit 0
 npx pnpm11-ci-guard --dir examples/v12-project      # 3 fail, 1 warn → exit 1
+npx pnpm11-ci-guard --dir examples/v13-project      # 4 fail, 0 warn → exit 1
 ```
 
 ## Limitations
 
 - **Static analysis only.** It reads files; it never runs pnpm, Docker, or your
-  workflow. It cannot see env vars injected by a runner, an org secret, a
-  `docker build --build-arg`, or an `.npmrc`.
+  workflow. It cannot see env vars injected by a runner, an org secret, or a
+  `docker build --build-arg`. Local `.npmrc` and `auth.ini` files in the repository are
+  scanned for unscoped pnpm 13 auth keys, but external or user-home npmrc files are not read.
 - **Discovery is by filename** (`Dockerfile`, `Dockerfile.*`, `*.dockerfile`,
   case-insensitive). A Dockerfile named something else is missed.
 - **Workflows must live under `.github/workflows/`.** Reusable workflows there are
@@ -418,11 +528,14 @@ npx pnpm11-ci-guard --dir examples/v12-project      # 3 fail, 1 warn → exit 1
   earlier stage that precedes the install counts. This favours false negatives.
 - **`shadowed-builtin-call` only sees literal call sites.** `pnpm $CMD` or a script
   that shells out indirectly is invisible to it.
-- **Only the top-level keys of `pnpm-workspace.yaml` are checked.** Their values are
-  not validated, and nested keys are not looked at.
-- **The known-setting list is a snapshot**, taken on 2026-10-21 against pnpm 12.15.0.
-  A setting added by a later pnpm is unknown to this tool, which is exactly why a key
-  that is not a near-miss of a known one is never more than a warning.
+- **Workspace YAML validation focuses on top-level keys plus targeted pnpm 13 blocks.**
+  Unknown-key checks classify top-level keys only; nested checks inspect `lockfile.format`
+  and `overrides` (flat and `overrides.rules`) for pnpm 13 errors.
+- **The known-setting list is a snapshot**, taken on 2026-12-11 against pnpm
+  `12.29.0 / 13.0.0-alpha.0`. A setting added by a later pnpm is unknown to this tool,
+  which is exactly why a key that is not a near-miss of a known one is never more than a
+  warning. Keys removed in pnpm 13 remain recognized on pnpm 12 pins except where flagged
+  by `pnpm13-deprecated-workspace-setting`.
 - **`--fix` does not migrate the `pnpm` field.** pnpm's codemod already does that
   properly, including `.npmrc` and workspace packages; duplicating it would be worse.
 
@@ -431,7 +544,7 @@ npx pnpm11-ci-guard --dir examples/v12-project      # 3 fail, 1 warn → exit 1
 ```bash
 npm install
 npm run build     # regenerate the self-contained dist/action.js
-npm test          # node --test: 137 tests, no test-framework dependency
+npm test          # node --test: 186 tests, no test-framework dependency
 ```
 
 `dist/action.js` is a committed build artifact. A test asserts it is byte-identical
@@ -462,4 +575,7 @@ MIT © Booyaka101
 - [What's different in pnpm 12](https://pnpm.io/blog/whats-different-in-pnpm-12): removed CLI forms and the git dependency change
 - [pnpm v12.0 release notes](https://pnpm.io/blog/releases/12.0) — unrecognized workspace settings
 - [pnpm v12.15.0 release notes](https://pnpm.io/blog/releases/12.15.0): `include` delegation, `bootConfig`, and `lockfile.integrityTarget`
+- [pnpm v12.28.0 release notes](https://pnpm.io/blog/releases/12.28.0): the 16 deprecated `pnpm-workspace.yaml` settings ahead of pnpm 13
+- [pnpm v12.29.0 release notes](https://pnpm.io/blog/releases/12.29.0): filtered dependency installs, crate tools, and `rustup` tool dependencies
+- [pnpm v13.0.0-alpha.0 release notes](https://github.com/pnpm/pnpm/releases/tag/v13.0.0-alpha.0): default global virtual store, removed legacy workspace settings, and `@pnpm/exe` discontinuation
 - [4 pitfalls migrating pnpm v10 → v11 in Docker/CI](https://dev.classmethod.jp/en/articles/pnpm-v10-to-v11-migration-docker-ci/)

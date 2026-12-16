@@ -1,16 +1,15 @@
 'use strict';
 
 // Snapshot of the settings pnpm recognises in pnpm-workspace.yaml, read from pnpm's own
-// recognizer on 2026-10-21 against pnpm 12.15.0: the three key lists and the WorkspaceSettings
-// serde fields in pnpm/crates/config/src/known_settings.rs and workspace_yaml/settings.rs,
-// unioned with the type tables in pnpm/crates/config/src/config_types.rs and the `include`
-// key in pnpm/crates/workspace/src/include.rs. pnpm matches on the camelCase spelling, so
-// kebab-case spellings of these same names are known too (pnpm warns about those separately).
-// A setting added to pnpm after this date is absent here, which is why an unknown key that is
-// not a near-miss of a known one never escalates past a warning.
+// recognizer on 2026-12-11 against pnpm 12.29.0 / 13.0.0-alpha.0: the three key lists and
+// WorkspaceSettings / MachineSettings serde fields in pnpm/crates/config/src/known_settings.rs,
+// workspace_yaml/settings.rs, and workspace_yaml/machine.rs, unioned with config_types.rs and
+// the `include` key in pnpm/crates/workspace/src/include.rs. pnpm matches on camelCase, so
+// kebab-case spellings normalize via toCamelCase (pnpm warns about kebab-case separately).
+// Keys removed in pnpm 13 stay in KNOWN_SETTINGS so pnpm 12 pins still recognise them.
 
-const SNAPSHOT_DATE = '2026-10-21';
-const SNAPSHOT_PNPM_VERSION = '12.15.0';
+const SNAPSHOT_DATE = '2026-12-11';
+const SNAPSHOT_PNPM_VERSION = '12.29.0 / 13.0.0-alpha.0';
 
 const KNOWN_SETTINGS = [
   'access', 'addMissingPeerTypes', 'aggregateOutput', 'allowBuilds', 'allowNew',
@@ -23,14 +22,14 @@ const KNOWN_SETTINGS = [
   'configByUri', 'configDependencies', 'configDir', 'cpu', 'dangerouslyAllowAllBuilds',
   'dedupeDirectDeps', 'dedupeInjectedDeps', 'dedupePeerDependents', 'dedupePeers',
   'deployAllFiles', 'depth', 'description', 'dev', 'dir', 'disallowWorkspaceCycles',
-  'dlxCacheMaxAge', 'dryRun', 'embedReadme', 'enableGlobalVirtualStore', 'enableModulesDir',
+  'dlxCacheMaxAge', 'dryRun', 'editor', 'embedReadme', 'enableGlobalVirtualStore', 'enableModulesDir',
   'enablePnp', 'enablePrePostScripts', 'engineStrict', 'excludeLinksFromLockfile', 'executionEnv',
   'extendNodePath', 'externalDependencies', 'extraBinPaths', 'extraEnv', 'failIfNoMatch',
   'fetchMinSpeedKiBps', 'fetchRetries', 'fetchRetryFactor', 'fetchRetryMaxtimeout',
   'fetchRetryMintimeout', 'fetchTimeout', 'fetchWarnTimeoutMs', 'fetchingConcurrency', 'filter',
   'filterProd', 'force', 'forceIgnoresPlatform', 'forceLegacyDeploy', 'frozenLockfile',
-  'frozenStore', 'git', 'gitBranchLockfile', 'gitChecks', 'gitShallowHosts', 'gitTagVersion',
-  'global', 'globalBinDir', 'globalDir', 'globalPath', 'globalPkgDir', 'globalPnpmfile',
+  'frozenStore', 'ghReleaseTools', 'git', 'gitBranchLockfile', 'gitChecks', 'gitShallowHosts', 'gitTagVersion',
+  'global', 'globalBinDir', 'globalDir', 'globalPackagesConfig', 'globalPath', 'globalPkgDir', 'globalPnpmfile',
   'globalPrefix', 'globalShims', 'globalVirtualStoreDir', 'hoist', 'hoistPattern',
   'hoistWorkspacePackages', 'hoistingLimits', 'httpProxy', 'httpsProxy', 'ignoreCompatibilityDb',
   'ignoreCurrentSpecifiers', 'ignorePnpmfile', 'ignoreScripts', 'ignoreWorkspace',
@@ -54,8 +53,8 @@ const KNOWN_SETTINGS = [
   'peersSuffixMaxLength', 'pending', 'permissions', 'pipelineBase', 'pipelines', 'pmOnFail',
   'pnpmExecPath', 'pnpmHomeDir', 'pnpmfile', 'pnprServer', 'preferFrozenLockfile',
   'preferOffline', 'preferSymlinkedExecutables', 'preferWorkspacePackages', 'prefix',
-  'preserveAbsolutePaths', 'production', 'progress', 'provenance', 'proxy', 'publicHoistPattern',
-  'publishBranch', 'publishWaitTimeout', 'python', 'recursive', 'recursiveInstall', 'registries',
+  'preserveAbsolutePaths', 'production', 'progress', 'projectScopedOptionalPeers', 'provenance', 'proxy', 'publicHoistPattern',
+  'publishBranch', 'publishWaitTimeout', 'python', 'recursive', 'recursiveInstall', 'referenceTime', 'registries',
   'registriesByPrefix', 'registriesByScope', 'registry', 'registryOptionsByUrl',
   'registrySupportsTimeField', 'remoteCache', 'remoteSideEffectsCache', 'reporter',
   'reporterHidePrefix', 'requiredScripts', 'resolutionMode', 'resolvePeersFromWorkspaceRoot',
@@ -65,14 +64,14 @@ const KNOWN_SETTINGS = [
   'shellEmulator', 'sideEffectsCache', 'sideEffectsCacheRead', 'sideEffectsCacheReadonly',
   'sideEffectsCacheWrite', 'signGitTag', 'skills', 'skipManifestObfuscation', 'sort', 'stateDir',
   'storeDir', 'storeIndexFormat', 'stream', 'strictDepBuilds', 'strictPeerDependencies',
-  'strictSsl', 'strictStorePkgContentCheck', 'supportedArchitectures', 'symlink',
+  'strictSsl', 'strictStorePkgContentCheck', 'supportedArchitectures', 'symlink', 'symlinkedLockfileTargetDirs',
   'syncInjectedDepsAfterScripts', 'tag', 'tagVersionPrefix', 'tasks', 'testPattern', 'tools',
   'trustLockfile', 'trustPolicy', 'trustPolicyExclude', 'trustPolicyExcludePrune',
   'trustPolicyIgnoreAfter', 'tryLoadDefaultPnpmfile', 'umask', 'unsafePerm', 'update',
   'updateConfig', 'updateNotifier', 'useBetaCli', 'useGitBranchLockfile', 'useLockfile',
   'useRunningStoreServer', 'useStderr', 'useStoreServer', 'userAgent', 'userConfig', 'userconfig',
   'verifyDepsBeforeRun', 'verifyStoreIntegrity', 'version', 'versioning', 'virtualStoreDir',
-  'virtualStoreDirMaxLength', 'virtualStoreOnly', 'virtualStoreType', 'workspaceConcurrency',
+  'virtualStoreDirMaxLength', 'virtualStoreOnly', 'virtualStoreType', 'warnUnusedOverrides', 'workspaceConcurrency',
   'workspaceDir', 'workspacePackagePatterns', 'workspacePackages', 'workspacePrefix',
   'workspaceRoot', 'yes',
 ];
@@ -80,14 +79,51 @@ const KNOWN_SETTINGS = [
 // pnpm reads these from the command line or the user's config rather than the workspace file.
 // It warns about them and never raises ERR_PNPM_UNRECOGNIZED_WORKSPACE_SETTINGS for them.
 const REFUSED_SETTINGS = [
-  'allProjects', 'allProjectsGraph', 'authConfig', 'bin', 'cliOptions', 'configByUri',
-  'configDir', 'dir', 'explicitlySetKeys', 'finders', 'globalBinDir', 'globalDir', 'globalPkgDir',
-  'hooks', 'macosBackup', 'npmrcAuthFile', 'packageManager', 'packageManagerNetworkConfig',
-  'packageManagerRegistries', 'pnpmHomeDir', 'prodAllProjectsGraph',
-  'prodOnlySelectedProjectDirs', 'rootProjectManifest', 'rootProjectManifestDir', 'scope',
-  'selectedProjectsGraph', 'stateDir', 'userConfig', 'userconfig', 'wantedPackageManager',
+  'allProjects', 'allProjectsGraph', 'authConfig', 'bin', 'ci', 'cliOptions', 'configByUri',
+  'configDir', 'dir', 'explicitlySetKeys', 'finders', 'globalBinDir', 'globalDir',
+  'globalPackagesConfig', 'globalPkgDir', 'globalShims', 'hooks', 'macosBackup', 'npmrcAuthFile',
+  'otp', 'packageManager', 'packageManagerNetworkConfig', 'packageManagerRegistries',
+  'pnpmHomeDir', 'prodAllProjectsGraph', 'prodOnlySelectedProjectDirs', 'rootProjectManifest',
+  'rootProjectManifestDir', 'scope', 'selectedProjectsGraph', 'stateDir',
+  'symlinkedLockfileTargetDirs', 'tools', 'userConfig', 'userconfig', 'wantedPackageManager',
   'workspaceDir',
 ];
+
+// The 16 workspace keys pnpm 12.28.0 warns on and pnpm 13.0.0-alpha.0 stops reading
+// (failing with ERR_PNPM_UNRECOGNIZED_WORKSPACE_SETTINGS when pnpm >= 13 is pinned).
+const DEPRECATED_V13_SETTINGS = {
+  auditConfig: 'use "audit" (move "ignoreGhsas" to "audit.ignore")',
+  auditLevel: 'use "audit.level"',
+  catalogPrune: 'use "catalog.unused: prune" (or "ignore") with packages under "catalog.entries"',
+  cleanupUnusedCatalogs: 'use "catalog.unused: prune" (or "ignore") with packages under "catalog.entries"',
+  dedupePeerDependents: 'removed in pnpm 13 (remove it)',
+  dedupePeers: 'removed in pnpm 13 (remove it, and set "lockfile.format: v13" if true)',
+  enableGlobalVirtualStore: 'use "virtualStoreType" ("global" or "project")',
+  ignoredOptionalDependencies: 'use "overrides" with ":optional": "-" (for example, "fsevents:optional": "-")',
+  namedRegistries: 'declare a "prefix" under "registries"',
+  nodeExperimentalPackageMap: 'removed in pnpm 13 (use "nodePackageMap.mode")',
+  nodePackageMapType: 'removed in pnpm 13 (use "nodePackageMap.type")',
+  peerDependencyRules: 'use "overrides" with ":peer" or updated peer config per pnpm 12.28 warnings; removed in pnpm 13',
+  registrySupportsTimeField: 'removed in pnpm 13 (use "supportsTimeField" in "registries")',
+  sideEffectsCacheReadonly: 'removed in pnpm 13 (remove it, and set "sideEffectsCache.write: false" if true)',
+  updateConfig: 'use "update" (rename "ignoreDependencies" to "ignoreDeps")',
+  warnUnusedOverrides: 'use "overrides.unused" ("warn" or "ignore") with selectors under "overrides.rules"',
+};
+
+// Additional legacy keys pnpm 13 stops reading outright (not part of the 12.28 deprecation list,
+// so they remain valid under pnpm 12 pins and fail only when pnpm >= 13 is pinned).
+const REMOVED_V13_ONLY_SETTINGS = {
+  enablePnp: 'removed in pnpm 13 (remove it)',
+  ignoredBuiltDependencies: 'removed in pnpm 13 (use "allowBuilds" or "permissions")',
+  neverBuiltDependencies: 'removed in pnpm 13 (use "allowBuilds" or "permissions")',
+  npmPath: 'removed in pnpm 13 (remove it)',
+  onlyBuiltDependencies: 'removed in pnpm 13 (use "allowBuilds" or "permissions")',
+  onlyBuiltDependenciesFile: 'removed in pnpm 13 (use "allowBuilds" or "permissions")',
+  projectScopedOptionalPeers: 'removed in pnpm 13 (remove it — peers resolve only from direct or root dependencies)',
+  scriptsPrependNodePath: 'removed in pnpm 13 (remove it)',
+  unsafePerm: 'removed in pnpm 13 (remove it)',
+  useBetaCli: 'removed in pnpm 13 (remove it)',
+};
 
 // pnpm skips the JSON-schema directive before it classifies anything.
 const SCHEMA_KEY = '$schema';
@@ -151,15 +187,84 @@ function closestKnownSetting(key) {
   return best;
 }
 
+function lookupSettingMap(map, key) {
+  const camel = toCamelCase(key);
+  if (!Object.prototype.hasOwnProperty.call(map, camel)) return null;
+  return { key: camel, guidance: map[camel] };
+}
+
+function getDeprecatedV13Setting(key) {
+  return lookupSettingMap(DEPRECATED_V13_SETTINGS, key);
+}
+
+function getRemovedV13OnlySetting(key) {
+  return lookupSettingMap(REMOVED_V13_ONLY_SETTINGS, key);
+}
+
+function isV13ComparatorBranch(branch) {
+  const hyphen = /^(.+?)\s+-\s+(.+)$/.exec(branch);
+  if (hyphen) return isV13ComparatorToken(hyphen[1]);
+
+  const rawTokens = branch.split(/\s+/).filter(Boolean);
+  const tokens = [];
+  for (let i = 0; i < rawTokens.length; i += 1) {
+    if (/^(>=|<=|>|<|=|\^|~)$/.test(rawTokens[i]) && rawTokens[i + 1]) {
+      tokens.push(rawTokens[i] + rawTokens[i + 1]);
+      i += 1;
+    } else {
+      tokens.push(rawTokens[i]);
+    }
+  }
+  return tokens.some((token) => isV13ComparatorToken(token));
+}
+
+function isV13ComparatorToken(token) {
+  const cleaned = String(token).trim().replace(/^npm:/i, '');
+  const m = /^(>=|=|\^|~|>)?v?(\d+)(?:\.[0-9xX*]+(?:\.[0-9xX*]+)?)?(?:-[0-9A-Za-z.-]+)?(?:\+.*)?$/.exec(
+    cleaned
+  );
+  if (!m) return false;
+  const op = m[1] || '';
+  const major = Number(m[2]);
+  if (Number.isNaN(major)) return false;
+  // Upper-bound comparators (`<`, `<=`) never match the regex above and never imply >=13 on their own.
+  if (op === '>') return major >= 13;
+  return major >= 13;
+}
+
+/** True when a semver spec / range requires pnpm >= 13 (including 13.0.0-alpha/beta/rc). */
+function isPnpm13OrHigherSpec(spec) {
+  if (typeof spec !== 'string') return false;
+  const withoutBuild = spec.trim().split('+')[0].trim();
+  if (!withoutBuild) return false;
+  const branches = withoutBuild
+    .split('||')
+    .map((b) => b.trim())
+    .filter(Boolean);
+  if (branches.length === 0) return false;
+  return branches.every((branch) => isV13ComparatorBranch(branch));
+}
+
+/** True when `readPnpmPin()` returned a pnpm >= 13 pin. */
+function isPnpm13Pin(pnpmPin) {
+  return Boolean(pnpmPin && pnpmPin.spec && isPnpm13OrHigherSpec(pnpmPin.spec));
+}
+
 module.exports = {
   SNAPSHOT_DATE,
   SNAPSHOT_PNPM_VERSION,
   KNOWN_SETTINGS,
   REFUSED_SETTINGS,
+  DEPRECATED_V13_SETTINGS,
+  REMOVED_V13_ONLY_SETTINGS,
   SCHEMA_KEY,
   NEAR_MISS_DISTANCE,
   toCamelCase,
   isKnownSetting,
   isRefusedSetting,
   closestKnownSetting,
+  getDeprecatedV13Setting,
+  getRemovedV13OnlySetting,
+  isPnpm13OrHigherSpec,
+  isPnpm13Pin,
 };

@@ -1,7 +1,7 @@
 # Examples
 
-Three throwaway sample projects used to demonstrate the tool. **Nothing here is part
-of the shipped package** — they exist so you can see real output before pointing
+Four throwaway sample projects used to demonstrate the tool. **Nothing here is part
+of the shipped package**, they exist so you can see real output before pointing
 `pnpm11-ci-guard` at your own repo.
 
 ## `broken-project/`
@@ -31,5 +31,16 @@ pin, and a dependency reached over SSH.
 
 ```bash
 npx pnpm11-ci-guard --dir examples/v12-project
+# exits 1
+```
+
+## `v13-project/`
+
+A project pinned to `pnpm@13.0.0-alpha.0` carrying settings deprecated in pnpm 12.28
+and removed in pnpm 13 (`enableGlobalVirtualStore`, `ignoredOptionalDependencies`), plus
+discontinued `@pnpm/exe` references:
+
+```bash
+npx pnpm11-ci-guard --dir examples/v13-project
 # exits 1
 ```

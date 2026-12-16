@@ -2,13 +2,22 @@
 
 const { readTextFile } = require('./walk.js');
 const { RULES, makeFinding, unreadableFileFinding, relPath } = require('./findings.js');
-const { SHADOWABLE_BUILTINS } = require('./pnpm-commands.js');
+const {
+  SHADOWABLE_BUILTINS,
+  findPnpmInvocations,
+  checkPnpmInvocationFlags,
+  matchDiscontinuedExe,
+  findDiscontinuedExeInCommand,
+  discontinuedExeFinding,
+} = require('./pnpm-commands.js');
+const { getDeprecatedV13Setting, getRemovedV13OnlySetting, isPnpm13Pin } = require('./pnpm-settings.js');
 
 const DOCS_V11 = 'https://pnpm.io/blog/releases/11.0';
 const DOCS_MIGRATION = 'https://pnpm.io/migration';
 const DOCS_V12 = 'https://pnpm.io/blog/whats-different-in-pnpm-12';
 
 const DEPENDENCY_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies'];
+const EXE_DEP_FIELDS = [...DEPENDENCY_FIELDS, 'peerDependencies'];
 
 /** The hosts pnpm 12 resolves through HTTPS. Anything else keeps its exact URL. */
 const HTTPS_RESOLVED_HOSTS = ['github.com', 'gitlab.com', 'bitbucket.org'];
@@ -35,6 +44,7 @@ const SSH_SPECIFIER = /^(?:git\+)?ssh:\/\/(?:([^@/]+)@)?([^@/:]+)/i;
 function checkPackageJson({ rootDir, packageJsons }) {
   const findings = [];
   const shadowedScripts = [];
+  const parsed = [];
   let buildApprovalConfig = false;
   let pnpmPin = null;
 
@@ -64,7 +74,13 @@ function checkPackageJson({ rootDir, packageJsons }) {
     }
 
     if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) continue;
+    if (file === 'package.json') pnpmPin = readPnpmPin(pkg);
+    parsed.push({ file, source, pkg });
+  }
 
+  const v13Pin = isPnpm13Pin(pnpmPin);
+
+  for (const { file, source, pkg } of parsed) {
     // ---- DETECTION 5 (half of it) ------------------------------------------
     // Record scripts that shadow a v11 built-in, but do NOT report them here.
     // Measured on 15 real repos, reporting the declaration alone produced 40
@@ -83,9 +99,9 @@ function checkPackageJson({ rootDir, packageJsons }) {
     // Docker build (see docker-missing-ci-env).
     if (hasBuildApprovalConfig(pkg.pnpm)) buildApprovalConfig = true;
 
-    if (file === 'package.json') pnpmPin = readPnpmPin(pkg);
-
     findings.push(...sshGitDependencies({ file, source, pkg }));
+    findings.push(...discontinuedExeInPackageJson({ file, source, pkg, pnpmPin }));
+    findings.push(...pnpmScriptsInPackageJson({ file, source, pkg, pnpmPin }));
 
     if (!Object.prototype.hasOwnProperty.call(pkg, 'pnpm')) continue;
 
@@ -94,6 +110,23 @@ function checkPackageJson({ rootDir, packageJsons }) {
       value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value) : [];
     const foundKeys = keys.length > 0 ? keys.join(', ') : '(empty)';
     const line = locateTopLevelKeyLine(source, 'pnpm');
+
+    const deprecatedNotes = keys
+      .map((k) => {
+        const hit = getDeprecatedV13Setting(k) || (v13Pin ? getRemovedV13OnlySetting(k) : null);
+        return hit ? `${k} -> ${hit.guidance}` : null;
+      })
+      .filter(Boolean);
+
+    const deprecationSuffix =
+      deprecatedNotes.length > 0
+        ? `. Deprecated for pnpm 13 (do not copy verbatim): ${deprecatedNotes.join('; ')}`
+        : '';
+
+    const fix =
+      deprecatedNotes.length > 0
+        ? `Move supported settings into pnpm-workspace.yaml and migrate deprecated keys for pnpm 13: ${deprecatedNotes.join('; ')}`
+        : 'Move these settings into pnpm-workspace.yaml';
 
     findings.push(
       makeFinding({
@@ -105,15 +138,134 @@ function checkPackageJson({ rootDir, packageJsons }) {
         context: 'top-level field',
         message:
           `FAIL: 'pnpm' field in ${file} is ignored by pnpm v11 — ` +
-          `move settings to pnpm-workspace.yaml. Found keys: ${foundKeys}`,
+          `move settings to pnpm-workspace.yaml. Found keys: ${foundKeys}${deprecationSuffix}`,
         short: `${file}: 'pnpm' field ignored by pnpm v11 — move to pnpm-workspace.yaml (found: ${foundKeys})`,
-        fix: 'Move these settings into pnpm-workspace.yaml',
+        fix,
         docs: DOCS_V11,
       })
     );
   }
 
   return { findings, shadowedScripts, buildApprovalConfig, pnpmPin };
+}
+
+function discontinuedExeInPackageJson({ file, source, pkg, pnpmPin }) {
+  const findings = [];
+
+  if (typeof pkg.packageManager === 'string') {
+    const trimmed = pkg.packageManager.trim();
+    const hit = matchDiscontinuedExe(trimmed);
+    if (hit) {
+      const cleanRef = hit.ref.split('+')[0];
+      const cleanSpec = hit.spec.split('+')[0];
+      findings.push(
+        discontinuedExeFinding({
+          file,
+          line: locateTopLevelKeyLine(source, 'packageManager'),
+          context: 'packageManager',
+          key: 'packageManager',
+          ref: cleanRef,
+          spec: cleanSpec,
+          pnpmPin,
+        })
+      );
+    }
+  }
+
+  const devEngines = pkg.devEngines;
+  if (devEngines && typeof devEngines === 'object' && !Array.isArray(devEngines)) {
+    for (const [section, declared] of Object.entries(devEngines)) {
+      const entries = Array.isArray(declared) ? declared : [declared];
+      for (const entry of entries) {
+        if (!entry || typeof entry !== 'object') continue;
+        if (typeof entry.name !== 'string' || entry.name.trim().toLowerCase() !== '@pnpm/exe') continue;
+        const spec = typeof entry.version === 'string' ? entry.version.trim().split('+')[0] : '';
+        const ref = spec ? `@pnpm/exe@${spec}` : '@pnpm/exe';
+        const line =
+          locateValueInBlock(source, 'devEngines', '@pnpm/exe') ||
+          locateKeyLineInObject(source, 'devEngines', section);
+        findings.push(
+          discontinuedExeFinding({
+            file,
+            line,
+            context: `devEngines.${section}`,
+            key: `devEngines.${section}`,
+            ref,
+            spec,
+            pnpmPin,
+          })
+        );
+      }
+    }
+  }
+
+  for (const field of EXE_DEP_FIELDS) {
+    const deps = pkg[field];
+    if (!deps || typeof deps !== 'object' || Array.isArray(deps)) continue;
+    if (!Object.prototype.hasOwnProperty.call(deps, '@pnpm/exe')) continue;
+    const rawSpec = typeof deps['@pnpm/exe'] === 'string' ? deps['@pnpm/exe'].trim() : '';
+    const ref = rawSpec ? `@pnpm/exe@${rawSpec}` : '@pnpm/exe';
+    findings.push(
+      discontinuedExeFinding({
+        file,
+        line: locateKeyLineInObject(source, field, '@pnpm/exe'),
+        context: field,
+        key: `${field}.@pnpm/exe`,
+        ref,
+        spec: rawSpec,
+        pnpmPin,
+      })
+    );
+  }
+
+  return findings;
+}
+
+function pnpmScriptsInPackageJson({ file, source, pkg, pnpmPin }) {
+  const scripts = pkg.scripts;
+  if (!scripts || typeof scripts !== 'object' || Array.isArray(scripts)) return [];
+  const findings = [];
+
+  for (const [scriptName, scriptCmd] of Object.entries(scripts)) {
+    if (typeof scriptCmd !== 'string' || scriptCmd.trim() === '') continue;
+    const line = locateKeyLineInObject(source, 'scripts', scriptName);
+    const context = `scripts.${scriptName}`;
+
+    for (const invocation of findPnpmInvocations(scriptCmd)) {
+      findings.push(...checkPnpmInvocationFlags(invocation, { file, line, context, pnpmPin }));
+    }
+
+    for (const exeHit of findDiscontinuedExeInCommand(scriptCmd)) {
+      findings.push(
+        discontinuedExeFinding({
+          file,
+          line,
+          context,
+          key: '@pnpm/exe',
+          ref: exeHit.ref,
+          spec: exeHit.spec,
+          pnpmPin,
+        })
+      );
+    }
+  }
+
+  return findings;
+}
+
+function locateValueInBlock(source, parent, needle) {
+  const startLine = locateTopLevelKeyLine(source, parent);
+  if (!startLine) return null;
+  const lines = source.split(/\r?\n/);
+  const parentLine = lines[startLine - 1];
+  const parentIndent = parentLine.length - parentLine.trimStart().length;
+  for (let i = startLine; i < lines.length; i += 1) {
+    const line = lines[i];
+    const indent = line.length - line.trimStart().length;
+    if (line.trim().startsWith('}') && indent <= parentIndent) return null;
+    if (line.includes(needle)) return i + 1;
+  }
+  return null;
 }
 
 /**
@@ -208,6 +360,7 @@ function readPnpmPin(pkg) {
 /** Keys that mean "this project gates dependency build scripts". */
 const BUILD_APPROVAL_KEYS = [
   'allowBuilds',
+  'permissions',
   'onlyBuiltDependencies',
   'neverBuiltDependencies',
   'ignoredBuiltDependencies',

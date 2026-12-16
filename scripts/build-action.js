@@ -33,6 +33,8 @@ const SRC_MODULES = [
   'yaml-source.js',
   'check-package-json.js',
   'check-workspace-yaml.js',
+  'check-npmrc.js',
+  'sarif.js',
   'report.js',
   'fix.js',
   'index.js',

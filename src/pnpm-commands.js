@@ -3,13 +3,16 @@
 /**
  * Shared shell-ish parsing for "how is pnpm actually being invoked here".
  *
- * Used by both the Dockerfile checker (RUN lines) and the workflow checker
- * (step `run:` blocks) so a `pnpm rebuild` is recognised identically in each.
+ * Used by the Dockerfile checker (RUN lines), workflow/action checker (step `run:`
+ * blocks), and package.json checker (`scripts`) so pnpm invocations and CLI flags
+ * are recognised identically in each.
  */
 
 const { RULES, makeFinding } = require('./findings.js');
+const { isPnpm13OrHigherSpec, isPnpm13Pin } = require('./pnpm-settings.js');
 
 const DOCS_V12 = 'https://pnpm.io/blog/whats-different-in-pnpm-12';
+const DOCS_V13 = 'https://github.com/pnpm/pnpm/releases/tag/v13.0.0-alpha.0';
 
 /**
  * pnpm v11 built-in commands that a same-named package.json script now shadows.
@@ -94,6 +97,7 @@ function parsePnpmInvocation(segment) {
 
   for (; i < tokens.length; i += 1) {
     const token = tokens[i];
+    if (token.startsWith('#')) break;
     if (token === '--') {
       args.push(...tokens.slice(i + 1));
       break;
@@ -165,33 +169,21 @@ function usesRemovedResolutionOnly(invocation) {
 }
 
 /**
- * Shared builder for pnpm 12 install-flag FAIL findings used by Dockerfile and workflow checkers.
+ * Shared builder for pnpm 12/13 command & flag findings across Dockerfiles, workflows, and scripts.
  */
-function v12InstallFlagFinding({ file, line, context, rule, key, describe }) {
+function commandFinding({ severity = 'fail', rule, file, line, context, key, docs = DOCS_V12, describe }) {
   const where = line == null ? file : `${file}:${line}`;
-  const { message, short, fix } = describe(where);
-  return makeFinding({
-    severity: 'fail',
-    rule,
-    file,
-    line,
-    context,
-    key,
-    message,
-    short,
-    fix,
-    docs: DOCS_V12,
-  });
+  const { message, short, fix } = describe(where, severity);
+  return makeFinding({ severity, rule, file, line, context, key, message, short, fix, docs });
 }
 
 /**
- * The finding for the above, shared by the Dockerfile and workflow checkers because the
- * command and the advice are identical in both; only the location differs.
+ * The finding for the above, shared by the Dockerfile, workflow, and script checkers.
  *
  * @param {{file: string, line: number|null, context: string}} site
  */
 function resolutionOnlyFinding({ file, line, context }) {
-  return v12InstallFlagFinding({
+  return commandFinding({
     file,
     line,
     context,
@@ -248,7 +240,7 @@ function frozenLockfileFinding({ file, line, context, value, raw }) {
     ? `passes an explicit boolean value that pnpm 12.0-12.3 rejects and pnpm 12 docs replace. Use \`${replacement}\` instead.`
     : `stops the build on pnpm 12 because boolean flags no longer accept separate value arguments. Use \`${replacement}\` instead.`;
 
-  return v12InstallFlagFinding({
+  return commandFinding({
     file,
     line,
     context,
@@ -272,8 +264,221 @@ function shadowedBuiltinCall(invocation) {
   return invocation.subcommand;
 }
 
+const UNINSTALL_SUBCOMMANDS = new Set(['uninstall', 'un', 'remove', 'rm']);
+const EXE_REF_RE = /(?:^|[\s"'`=:(,/])(@pnpm\/exe(?:@([^\s"'`,;)|&/]+))?)(?=$|[\s"'`,;)|&/])/i;
+
+function isUninstallSegment(segment) {
+  const tokens = String(segment).trim().split(/\s+/).filter(Boolean);
+  let i = 0;
+  while (i < tokens.length && tokens[i].startsWith('--mount')) i += 1;
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i += 1;
+  if (tokens[i] === 'env') {
+    i += 1;
+    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i += 1;
+  }
+  const program = tokens[i] ? tokens[i].split(/[\\/]/).pop().toLowerCase() : '';
+  if (!['npm', 'npm.cmd', 'pnpm', 'pnpm.cjs', 'pnpm.exe', 'yarn', 'bun'].includes(program)) {
+    return false;
+  }
+  for (let j = i + 1; j < tokens.length; j += 1) {
+    if (tokens[j] === '--') return false;
+    if (tokens[j].startsWith('-')) continue;
+    return UNINSTALL_SUBCOMMANDS.has(tokens[j].toLowerCase());
+  }
+  return false;
+}
+
+/** Match a discontinued `@pnpm/exe` reference in a string (returning `{ ref, spec }` or null). */
+function matchDiscontinuedExe(text) {
+  if (typeof text !== 'string') return null;
+  const m = EXE_REF_RE.exec(text);
+  if (!m) return null;
+  return { ref: m[1], spec: m[2] ? stripQuotes(m[2]) : '' };
+}
+
+/**
+ * Find `@pnpm/exe` installs/invocations in a shell command, skipping uninstall/remove cleanup commands.
+ *
+ * @param {string} command
+ * @returns {{segment: string, ref: string, spec: string}[]}
+ */
+function findDiscontinuedExeInCommand(command) {
+  const found = [];
+  for (const segment of splitSegments(command)) {
+    if (segment.startsWith('#') || isUninstallSegment(segment)) continue;
+    const codePart = segment.replace(/\s+#.*$/, '');
+    const hit = matchDiscontinuedExe(codePart);
+    if (hit) found.push({ segment, ...hit });
+  }
+  return found;
+}
+
+/**
+ * Shared FAIL/WARN finding for discontinued `@pnpm/exe` references (dropped in pnpm 13).
+ */
+function discontinuedExeFinding({ file, line, context, key = '@pnpm/exe', ref = '@pnpm/exe', spec = '', pnpmPin = null }) {
+  const isV13 = isPnpm13OrHigherSpec(spec) || isPnpm13Pin(pnpmPin);
+  const detail = isV13
+    ? 'is discontinued in pnpm 13 — pnpm is no longer published as @pnpm/exe. Install the `pnpm` package instead (it is the same standalone native executable; run `npm uninstall -g @pnpm/exe` before `npm install -g pnpm`).'
+    : 'is discontinued starting in pnpm 13 — pnpm is no longer published as @pnpm/exe. Migrate to the `pnpm` package before upgrading to pnpm 13.';
+  return commandFinding({
+    severity: isV13 ? 'fail' : 'warn',
+    rule: RULES.PNPM13_DISCONTINUED_EXE,
+    file,
+    line,
+    context,
+    key,
+    docs: DOCS_V13,
+    describe: (where, severity) => ({
+      message: `${severity.toUpperCase()}: ${where}: ${ref} (${context}) ${detail}`,
+      short: `${where}: ${ref} in ${context} is discontinued in pnpm 13 (${isV13 ? 'use `pnpm` instead' : 'migrate to `pnpm`'})`,
+      fix: 'Replace `@pnpm/exe` with `pnpm` (run `npm uninstall -g @pnpm/exe` before `npm install -g pnpm`)',
+    }),
+  });
+}
+
+/**
+ * pnpm 13 removed `pnpm env` (fails with ERR_PNPM_ENV_REMOVED).
+ *
+ * @param {{subcommand: string|null, args: string[], flags: string[]}} invocation
+ */
+function usesRemovedV13EnvCommand(invocation) {
+  return Boolean(invocation && invocation.subcommand === 'env');
+}
+
+/**
+ * Shared FAIL/WARN finding for removed `pnpm env` command (dropped in pnpm 13).
+ *
+ * @param {{file: string, line: number|null, context: string, pnpmPin?: {source: string, spec: string|null}|null}} site
+ */
+function removedEnvCommandFinding({ file, line, context, pnpmPin = null }) {
+  const isV13 = isPnpm13Pin(pnpmPin);
+  const detail = isV13
+    ? 'is removed in pnpm 13 and fails with ERR_PNPM_ENV_REMOVED. Use `pnpm runtime set node <version> -g` to install Node.js, `pnpm runtime unset node -g` to remove every installed version, and `pnpm view node versions` to list its versions.'
+    : 'is removed in pnpm 13 (fails with ERR_PNPM_ENV_REMOVED). Migrate to `pnpm runtime set node <version> -g`, `pnpm runtime unset node -g`, or `pnpm view node versions` before upgrading to pnpm 13.';
+  return commandFinding({
+    severity: isV13 ? 'fail' : 'warn',
+    rule: RULES.PNPM13_REMOVED_ENV_COMMAND || 'pnpm13-removed-env-command',
+    file,
+    line,
+    context,
+    key: 'pnpm env',
+    docs: DOCS_V13,
+    describe: (where, severity) => ({
+      message: `${severity.toUpperCase()}: ${where}: \`pnpm env\` (${context}) ${detail}`,
+      short: `${where}: \`pnpm env\` in ${context} is removed in pnpm 13 (use \`pnpm runtime set node <version> -g\`)`,
+      fix: 'Replace `pnpm env` with `pnpm runtime set node <version> -g`, `pnpm runtime unset node -g`, or `pnpm view node versions`',
+    }),
+  });
+}
+
+const REMOVED_V13_CLI_FLAGS = [
+  {
+    canonical: '--node-experimental-package-map',
+    variants: new Set(['--node-experimental-package-map', '--no-node-experimental-package-map']),
+    setting: 'nodePackageMap.mode',
+  },
+  {
+    canonical: '--side-effects-cache-readonly',
+    variants: new Set(['--side-effects-cache-readonly', '--no-side-effects-cache-readonly']),
+    setting: 'sideEffectsCache.write: false',
+  },
+];
+
+/**
+ * Find pnpm 13 removed CLI flags (`--node-experimental-package-map`, `--side-effects-cache-readonly`)
+ * on a parsed pnpm invocation (arguments after `--` are never in `invocation.flags`).
+ *
+ * @param {{subcommand: string|null, args: string[], flags: string[]}} invocation
+ * @returns {{raw: string, canonical: string, setting: string}[]}
+ */
+function findRemovedV13CliFlags(invocation) {
+  if (!invocation || !Array.isArray(invocation.flags)) return [];
+  const hits = [];
+  const seen = new Set();
+
+  for (const flag of invocation.flags) {
+    const name = flag.split('=')[0];
+    for (const entry of REMOVED_V13_CLI_FLAGS) {
+      if (!entry.variants.has(name) || seen.has(entry.canonical)) continue;
+      seen.add(entry.canonical);
+      hits.push({ raw: flag, canonical: entry.canonical, setting: entry.setting });
+    }
+  }
+
+  return hits;
+}
+
+/**
+ * Shared FAIL/WARN finding for a CLI flag removed in pnpm 13.
+ *
+ * @param {{file: string, line: number|null, context: string, raw?: string, canonical: string, setting: string, pnpmPin?: {source: string, spec: string|null}|null}} site
+ */
+function removedV13CliFlagFinding({
+  file,
+  line,
+  context,
+  raw,
+  canonical,
+  setting,
+  pnpmPin = null,
+}) {
+  const isV13 = isPnpm13Pin(pnpmPin);
+  const used = raw || canonical;
+  const detail = isV13
+    ? `is removed in pnpm 13. Configure \`${setting}\` in \`pnpm-workspace.yaml\` instead.`
+    : `is removed in pnpm 13. Migrate to \`${setting}\` in \`pnpm-workspace.yaml\` before upgrading to pnpm 13.`;
+  return commandFinding({
+    severity: isV13 ? 'fail' : 'warn',
+    rule: RULES.PNPM13_REMOVED_CLI_FLAG || 'pnpm13-removed-cli-flag',
+    file,
+    line,
+    context,
+    key: canonical,
+    docs: DOCS_V13,
+    describe: (where, severity) => ({
+      message: `${severity.toUpperCase()}: ${where}: \`${used}\` (${context}) ${detail}`,
+      short: `${where}: \`${used}\` in ${context} is removed in pnpm 13 (use \`${setting}\` in pnpm-workspace.yaml)`,
+      fix: `Remove \`${used}\` and configure \`${setting}\` in \`pnpm-workspace.yaml\``,
+    }),
+  });
+}
+
+/**
+ * Run all pnpm 12/13 CLI command & flag checks for a single parsed pnpm invocation.
+ * Shared by Dockerfile (`RUN`), workflow/action (`run:`), and `package.json#scripts` checkers.
+ *
+ * @param {{subcommand: string|null, args: string[], flags: string[]}} invocation
+ * @param {{file: string, line: number|null, context: string, pnpmPin?: {source: string, spec: string|null}|null}} site
+ * @returns {object[]}
+ */
+function checkPnpmInvocationFlags(invocation, { file, line, context, pnpmPin = null }) {
+  if (!invocation) return [];
+  const findings = [];
+
+  if (usesRemovedResolutionOnly(invocation)) {
+    findings.push(resolutionOnlyFinding({ file, line, context }));
+  }
+
+  const frozenValue = usesExplicitFrozenLockfileValue(invocation);
+  if (frozenValue) {
+    findings.push(frozenLockfileFinding({ file, line, context, ...frozenValue }));
+  }
+
+  if (usesRemovedV13EnvCommand(invocation)) {
+    findings.push(removedEnvCommandFinding({ file, line, context, pnpmPin }));
+  }
+
+  for (const flagHit of findRemovedV13CliFlags(invocation)) {
+    findings.push(removedV13CliFlagFinding({ file, line, context, ...flagHit, pnpmPin }));
+  }
+
+  return findings;
+}
+
 module.exports = {
   SHADOWABLE_BUILTINS,
+  REMOVED_V13_CLI_FLAGS,
   splitSegments,
   parsePnpmInvocation,
   findPnpmInvocations,
@@ -283,5 +488,13 @@ module.exports = {
   resolutionOnlyFinding,
   usesExplicitFrozenLockfileValue,
   frozenLockfileFinding,
+  usesRemovedV13EnvCommand,
+  removedEnvCommandFinding,
+  findRemovedV13CliFlags,
+  removedV13CliFlagFinding,
+  checkPnpmInvocationFlags,
   shadowedBuiltinCall,
+  matchDiscontinuedExe,
+  findDiscontinuedExeInCommand,
+  discontinuedExeFinding,
 };
