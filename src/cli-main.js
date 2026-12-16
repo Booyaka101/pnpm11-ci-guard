@@ -1,7 +1,7 @@
 'use strict';
 
 const { scan, ScanError, VERSION } = require('./index.js');
-const { formatText, formatJson } = require('./report.js');
+const { formatText, formatJson, formatSarif } = require('./report.js');
 const { applyFixes, formatFixReport } = require('./fix.js');
 const { ALL_RULES } = require('./findings.js');
 
@@ -9,8 +9,9 @@ const USAGE = `pnpm11-ci-guard v${VERSION}
 
   Catch the pnpm v11 migration in the two places pnpm's own codemod does not
   reach: your Dockerfiles and your CI workflows. These changes keep the build
-  green while quietly ignoring your configuration. The v11 to v12 hop is
-  checked too, including the CLI flags that stop a build outright.
+  green while quietly ignoring your configuration. The v11 to v12 hop and
+  v12.28+ / v13 readiness are checked too, including deprecated workspace keys
+  and discontinued @pnpm/exe references.
 
 USAGE
   npx pnpm11-ci-guard [options]
@@ -23,6 +24,7 @@ OPTIONS
   --fix-dry-run       Show exactly what --fix would change, without writing
   --ignore <rules>    Comma-separated rule ids to suppress
   --json              Print machine-readable JSON: { fail: [...], warn: [...] }
+  --sarif             Print SARIF 2.1.0 JSON for GitHub Code Scanning
   --no-color          Disable ANSI colour (also honours NO_COLOR)
   -h, --help          Show this help
   -v, --version       Print the version
@@ -40,10 +42,19 @@ CHECKS (v10 to v11)
   pnpm 11.6+ still reads it.
 
 CHECKS (v11 to v12)
-  FAIL  pnpm12-resolution-only           \`pnpm install --resolution-only\` is rejected by v12
-  FAIL  pnpm12-frozen-lockfile-value     \`pnpm install --frozen-lockfile false\` is rejected by v12
-  FAIL  pnpm12-unknown-workspace-setting unknown pnpm-workspace.yaml key (FAIL when pnpm is pinned)
-  WARN  pnpm12-ssh-git-dependency        git+ssh:// dep on a host v12 resolves over HTTPS
+  FAIL  pnpm12-resolution-only             \`pnpm install --resolution-only\` is rejected by v12
+  FAIL  pnpm12-frozen-lockfile-value       \`pnpm install --frozen-lockfile false\` is rejected by v12
+  FAIL  pnpm12-unknown-workspace-setting   unknown pnpm-workspace.yaml key (FAIL when pnpm is pinned)
+  WARN  pnpm12-ssh-git-dependency          git+ssh:// dep on a host v12 resolves over HTTPS
+
+CHECKS (v12.28+ to v13)
+  FAIL  pnpm13-deprecated-workspace-setting  deprecated workspace key (WARN <v13, FAIL >=v13)
+  FAIL  pnpm13-discontinued-exe              discontinued @pnpm/exe reference (use \`pnpm\`)
+  FAIL  pnpm13-lockfile-v9                   lockfile.format: v9 fails in v13 (WARN <v13, FAIL >=v13)
+  FAIL  pnpm13-override-version-ref          $-prefixed override ref fails in v13 (use catalog:)
+  FAIL  pnpm13-removed-env-command           \`pnpm env\` removed in v13 (use \`pnpm runtime\`)
+  FAIL  pnpm13-removed-cli-flag              removed v13 CLI flags in CI, Dockerfiles, or scripts
+  FAIL  pnpm13-unscoped-npmrc-auth           unscoped auth in .npmrc or auth.ini fails in v13
 
 ALWAYS
   WARN  unreadable-input                 malformed YAML/JSON — reported, never fatal
@@ -51,9 +62,9 @@ ALWAYS
 AUTOFIXABLE
   docker-npm-config-env, workflow-npm-config-env, docker-missing-workspace-copy.
   The 'pnpm' field is migrated by pnpm's own codemod: pnpx codemod run pnpm-v10-to-v11
-  The v11 to v12 rules are deliberately not autofixable: swapping --resolution-only for a
-  \`pnpm peers check\` step changes what the pipeline does, and adding a git config line to
-  someone's image is not a mechanical edit.
+  The v12 and v13 rules are deliberately not autofixable: swapping --resolution-only for a
+  \`pnpm peers check\` step, migrating deprecated workspace keys, or replacing @pnpm/exe
+  changes build behaviour or config semantics and stays a human review step.
 
 EXIT CODES
   0  no FAIL findings (or --mode warn)
@@ -66,8 +77,9 @@ EXAMPLES
   npx pnpm11-ci-guard --fix && git diff
   npx pnpm11-ci-guard --dir ./services/api --ignore docker-missing-ci-env
   npx pnpm11-ci-guard --json | jq '.fail[].message'
+  npx pnpm11-ci-guard --sarif > pnpm11-ci-guard.sarif
 
-Docs: https://pnpm.io/migration and https://pnpm.io/blog/whats-different-in-pnpm-12
+Docs: https://pnpm.io/migration, https://pnpm.io/blog/whats-different-in-pnpm-12, and https://pnpm.io/blog/releases/12.28.0
 `;
 
 const KNOWN_FLAGS = new Set([
@@ -77,6 +89,7 @@ const KNOWN_FLAGS = new Set([
   '--fix',
   '--fix-dry-run',
   '--json',
+  '--sarif',
   '--no-color',
   '--color',
   '-h',
@@ -95,7 +108,7 @@ const VALUE_FLAG_KEYS = {
 /**
  * @param {string[]} argv
  * @returns {{dir: string, mode: string, ignore: string, fix: boolean, fixDryRun: boolean,
- *            json: boolean, color: boolean|null, help: boolean, version: boolean}}
+ *            json: boolean, sarif: boolean, color: boolean|null, help: boolean, version: boolean}}
  */
 function parseArgs(argv) {
   const opts = {
@@ -105,6 +118,7 @@ function parseArgs(argv) {
     fix: false,
     fixDryRun: false,
     json: false,
+    sarif: false,
     color: null,
     help: false,
     version: false,
@@ -123,6 +137,10 @@ function parseArgs(argv) {
     }
     if (arg === '--json') {
       opts.json = true;
+      continue;
+    }
+    if (arg === '--sarif') {
+      opts.sarif = true;
       continue;
     }
     if (arg === '--fix') {
@@ -168,6 +186,10 @@ function parseArgs(argv) {
 
     // Bare positional: treat as the directory, so `npx pnpm11-ci-guard ./app` works.
     opts.dir = arg;
+  }
+
+  if (opts.json && opts.sarif) {
+    throw new UsageError('Options --json and --sarif cannot be used together');
   }
 
   return opts;
@@ -270,6 +292,8 @@ function runCli(argv, io = {}) {
       };
     }
     stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+  } else if (opts.sarif) {
+    stdout.write(`${formatSarif(result)}\n`);
   } else {
     if (fixResult) {
       stdout.write(`${formatFixReport(fixResult, { dryRun: opts.fixDryRun })}\n\n`);

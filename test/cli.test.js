@@ -18,6 +18,7 @@ test('--help prints usage and exits 0', async () => {
   assert.match(stdout, /--dir <path>/);
   assert.match(stdout, /--mode <fail\|warn>/);
   assert.match(stdout, /--json/);
+  assert.match(stdout, /--sarif/);
   assert.match(stdout, /EXIT CODES/);
 });
 
@@ -136,4 +137,45 @@ test('NO_COLOR keeps the output free of ANSI escapes', async () => {
 test('--color forces ANSI escapes even when stdout is a pipe', async () => {
   const { stdout } = await runNode(CLI, ['--dir', BROKEN, '--color'], { env: { NO_COLOR: '' } });
   assert.match(stdout, new RegExp(String.fromCharCode(27) + '\\[31m'));
+});
+
+test('--sarif emits valid SARIF 2.1.0 JSON and exits 1 on FAIL findings', async () => {
+  const { code, stdout } = await runNode(CLI, ['--dir', BROKEN, '--sarif']);
+  assert.equal(code, 1);
+
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.$schema, 'https://json.schemastore.org/sarif-2.1.0.json');
+  assert.equal(parsed.version, '2.1.0');
+  assert.equal(parsed.runs.length, 1);
+  assert.equal(parsed.runs[0].tool.driver.name, 'pnpm11-ci-guard');
+
+  const results = parsed.runs[0].results;
+  assert.equal(results.length, 10);
+  assert.equal(results.filter((r) => r.level === 'error').length, 3);
+  assert.equal(results.filter((r) => r.level === 'warning').length, 7);
+});
+
+test('--sarif on a clean project emits empty results and exits 0', async () => {
+  const { code, stdout } = await runNode(CLI, ['--dir', CLEAN, '--sarif']);
+  assert.equal(code, 0);
+
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.$schema, 'https://json.schemastore.org/sarif-2.1.0.json');
+  assert.equal(parsed.version, '2.1.0');
+  assert.deepEqual(parsed.runs[0].results, []);
+});
+
+test('--sarif with --mode warn emits findings and exits 0', async () => {
+  const { code, stdout } = await runNode(CLI, ['--dir', BROKEN, '--mode', 'warn', '--sarif']);
+  assert.equal(code, 0);
+
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.runs[0].results.length, 10);
+});
+
+test('--json and --sarif together exit 2 with a usage error', async () => {
+  const { code, stdout, stderr } = await runNode(CLI, ['--dir', CLEAN, '--json', '--sarif']);
+  assert.equal(code, 2);
+  assert.equal(stdout, '');
+  assert.match(stderr, /--json and --sarif cannot be used together/);
 });

@@ -12,13 +12,14 @@ const {
   relPath,
 } = require('./findings.js');
 const {
-  findPnpmInvocations,
+  splitSegments,
+  parsePnpmInvocation,
   isUnsupportedGlobalInstall,
-  usesRemovedResolutionOnly,
-  resolutionOnlyFinding,
-  usesExplicitFrozenLockfileValue,
-  frozenLockfileFinding,
+  checkPnpmInvocationFlags,
   shadowedBuiltinCall,
+  matchDiscontinuedExe,
+  findDiscontinuedExeInCommand,
+  discontinuedExeFinding,
 } = require('./pnpm-commands.js');
 
 const DOCS_V11 = 'https://pnpm.io/blog/releases/11.0';
@@ -40,7 +41,7 @@ const DOCS_MIGRATION = 'https://pnpm.io/migration';
  * @param {string[]} [input.actions] local action manifest paths
  * @returns {{findings: object[], builtinCalls: {file: string, line: number|null, name: string, segment: string}[]}}
  */
-function checkWorkflows({ rootDir, workflows, actions = [] }) {
+function checkWorkflows({ rootDir, workflows, actions = [], pnpmPin = null }) {
   const findings = [];
   const builtinCalls = [];
 
@@ -95,54 +96,89 @@ function checkWorkflows({ rootDir, workflows, actions = [] }) {
         if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
         const context = `step ${describeStep(step, i)} in ${parent}`;
         collect(step.env, context, [...jsonPath, i, 'env']);
+        collectExeInMapping(step.with, `with in ${context}`, [...jsonPath, i, 'with']);
         inspectRun(step, context, [...jsonPath, i, 'run']);
       }
     }
 
-    /** DETECTION 6 + `pnpm <builtin>` call sites inside a step's `run:` script. */
+    /** DETECTION 6 + `pnpm <builtin>` call sites + `@pnpm/exe` inside a step's `run:` script. */
     function inspectRun(step, context, sourcePath) {
       if (typeof step.run !== 'string' || step.run.trim() === '') return;
 
-      for (const invocation of findPnpmInvocations(step.run)) {
-        const line = locations.runLine(sourcePath, invocation);
+      for (const segment of splitSegments(step.run)) {
+        const invocation = parsePnpmInvocation(segment);
+        const exeHits = findDiscontinuedExeInCommand(segment);
 
-        if (isUnsupportedGlobalInstall(invocation)) {
-          const where = line == null ? file : `${file}:${line}`;
+        if (!invocation && exeHits.length === 0) continue;
+        const line = locations.runLine(sourcePath, { segment });
+
+        if (invocation) {
+          if (isUnsupportedGlobalInstall(invocation)) {
+            const where = line == null ? file : `${file}:${line}`;
+            findings.push(
+              makeFinding({
+                severity: 'fail',
+                rule: RULES.UNSUPPORTED_GLOBAL_INSTALL,
+                file,
+                line,
+                context,
+                message:
+                  `FAIL: ${file}: \`pnpm install -g\` with no arguments in ${context} is no longer ` +
+                  `supported in pnpm v11 — use \`pnpm add -g <pkg>\``,
+                short: `${where}: \`pnpm install -g\` unsupported in v11 (use \`pnpm add -g <pkg>\`)`,
+                fix: 'Replace with `pnpm add -g <pkg>`',
+                docs: DOCS_MIGRATION,
+              })
+            );
+          }
+
+          findings.push(...checkPnpmInvocationFlags(invocation, { file, line, context, pnpmPin }));
+
+          const builtin = shadowedBuiltinCall(invocation);
+          if (builtin) {
+            builtinCalls.push({ file, line, name: builtin, segment, context });
+          }
+        }
+
+        for (const exeHit of exeHits) {
           findings.push(
-            makeFinding({
-              severity: 'fail',
-              rule: RULES.UNSUPPORTED_GLOBAL_INSTALL,
+            discontinuedExeFinding({
               file,
               line,
               context,
-              message:
-                `FAIL: ${file}: \`pnpm install -g\` with no arguments in ${context} is no longer ` +
-                `supported in pnpm v11 — use \`pnpm add -g <pkg>\``,
-              short: `${where}: \`pnpm install -g\` unsupported in v11 (use \`pnpm add -g <pkg>\`)`,
-              fix: 'Replace with `pnpm add -g <pkg>`',
-              docs: DOCS_MIGRATION,
+              key: '@pnpm/exe',
+              ref: exeHit.ref,
+              spec: exeHit.spec,
+              pnpmPin,
             })
           );
         }
+      }
+    }
 
-        if (usesRemovedResolutionOnly(invocation)) {
-          findings.push(resolutionOnlyFinding({ file, line, context }));
-        }
-
-        const frozenValue = usesExplicitFrozenLockfileValue(invocation);
-        if (frozenValue) {
-          findings.push(frozenLockfileFinding({ file, line, context, ...frozenValue }));
-        }
-
-        const builtin = shadowedBuiltinCall(invocation);
-        if (builtin) {
-          builtinCalls.push({ file, line, name: builtin, segment: invocation.segment, context });
-        }
+    function collectExeInMapping(mapObj, contextForKey, jsonPath) {
+      if (!mapObj || typeof mapObj !== 'object' || Array.isArray(mapObj)) return;
+      for (const [key, val] of Object.entries(mapObj)) {
+        if (typeof val !== 'string') continue;
+        const exeHit = matchDiscontinuedExe(val);
+        if (!exeHit) continue;
+        findings.push(
+          discontinuedExeFinding({
+            file,
+            line: locations.envKeyLine(jsonPath, key),
+            context: typeof contextForKey === 'function' ? contextForKey(key) : contextForKey,
+            key,
+            ref: exeHit.ref,
+            spec: exeHit.spec,
+            pnpmPin,
+          })
+        );
       }
     }
 
     function collect(envObj, context, jsonPath) {
       if (!envObj || typeof envObj !== 'object' || Array.isArray(envObj)) return;
+      collectExeInMapping(envObj, (key) => `env.${key} in ${context}`, jsonPath);
       for (const key of Object.keys(envObj)) {
         if (!isIgnoredNpmConfigKey(key)) continue;
         const renamed = toPnpmConfigKey(key);

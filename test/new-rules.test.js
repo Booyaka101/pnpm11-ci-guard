@@ -20,11 +20,14 @@ const {
   SNAPSHOT_PNPM_VERSION,
   KNOWN_SETTINGS,
   REFUSED_SETTINGS,
+  DEPRECATED_V13_SETTINGS,
   toCamelCase,
   isKnownSetting,
   isRefusedSetting,
   closestKnownSetting,
+  isPnpm13OrHigherSpec,
 } = require('../src/pnpm-settings.js');
+const { formatText, formatMarkdown } = require('../src/report.js');
 const { applyFixes } = require('../src/fix.js');
 
 const FIXTURES = path.join(__dirname, 'fixtures');
@@ -577,12 +580,12 @@ test('workflow, composite action, and multi-line Dockerfile detect explicit --fr
   assert.equal(fixResult.unfixable.length, 4);
 });
 
-test('pnpm 12.15 workspace settings snapshot recognises all new keys and normalises kebab-case', (t) => {
+test('pnpm 12.29 / 13.0.0-alpha.0 workspace settings snapshot recognises all new keys and normalises kebab-case', (t) => {
   const fs = require('node:fs');
   const os = require('node:os');
 
-  assert.equal(SNAPSHOT_DATE, '2026-10-21');
-  assert.equal(SNAPSHOT_PNPM_VERSION, '12.15.0');
+  assert.equal(SNAPSHOT_DATE, '2026-12-11');
+  assert.equal(SNAPSHOT_PNPM_VERSION, '12.29.0 / 13.0.0-alpha.0');
 
   assert.deepEqual(KNOWN_SETTINGS, [...new Set(KNOWN_SETTINGS)].sort());
   assert.deepEqual(REFUSED_SETTINGS, [...new Set(REFUSED_SETTINGS)].sort());
@@ -591,7 +594,10 @@ test('pnpm 12.15 workspace settings snapshot recognises all new keys and normali
     'addMissingPeerTypes',
     'autoDedupe',
     'bootConfig',
+    'editor',
     'forceIgnoresPlatform',
+    'ghReleaseTools',
+    'globalPackagesConfig',
     'include',
     'lockfile',
     'maxTarballUnpackedSize',
@@ -599,29 +605,38 @@ test('pnpm 12.15 workspace settings snapshot recognises all new keys and normali
     'nodeLinker',
     'nodePackageMap',
     'permissions',
+    'projectScopedOptionalPeers',
     'publishWaitTimeout',
+    'referenceTime',
     'remoteCache',
     'saveTypes',
     'sideEffectsCache',
     'skills',
     'storeIndexFormat',
+    'symlinkedLockfileTargetDirs',
+    'warnUnusedOverrides',
     'auto-dedupe',
     'add-missing-peer-types',
+    'gh-release-tools',
+    'reference-time',
     'store-index-format',
+    'warn-unused-overrides',
   ]) {
     assert.ok(isKnownSetting(key), `expected ${key} to be recognised`);
   }
 
-  assert.ok(isRefusedSetting('macosBackup'));
+  for (const key of ['ci', 'globalPackagesConfig', 'globalShims', 'macosBackup', 'otp', 'symlinkedLockfileTargetDirs', 'tools']) {
+    assert.ok(isRefusedSetting(key), `expected ${key} to be refused`);
+  }
   assert.equal(toCamelCase('--save-catalog-name'), 'saveCatalogName');
   assert.equal(toCamelCase('sha512'), 'sha512');
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-v1215-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-v1229-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   fs.writeFileSync(
     path.join(dir, 'package.json'),
-    JSON.stringify({ name: 'v1215', packageManager: 'pnpm@12.15.0' }, null, 2)
+    JSON.stringify({ name: 'v1229', packageManager: 'pnpm@12.29.0' }, null, 2)
   );
   fs.writeFileSync(
     path.join(dir, 'pnpm-workspace.yaml'),
@@ -636,6 +651,10 @@ test('pnpm 12.15 workspace settings snapshot recognises all new keys and normali
       '    build: true',
       'addMissingPeerTypes: true',
       'storeIndexFormat: files',
+      'ghReleaseTools:',
+      '  just:',
+      '    repo: casey/just',
+      'referenceTime: 2026-12-01T00:00:00Z',
       'bootConfig:',
       '  minimumReleaseAge: 1440',
       'remoteCache:',
@@ -730,4 +749,429 @@ test('inline env prefixes and backslash-continued workflow and Dockerfile comman
   );
   assert.ok(dockerFrozen);
   assert.equal(dockerFrozen.line, 3);
+});
+
+// --- pnpm 12.28+ to 13 readiness ------------------------------------------
+
+test('DEPRECATED_V13_SETTINGS covers all 16 deprecated keys with exact guidance', () => {
+  const expectedKeys = [
+    'auditConfig',
+    'auditLevel',
+    'catalogPrune',
+    'cleanupUnusedCatalogs',
+    'dedupePeerDependents',
+    'dedupePeers',
+    'enableGlobalVirtualStore',
+    'ignoredOptionalDependencies',
+    'namedRegistries',
+    'nodeExperimentalPackageMap',
+    'nodePackageMapType',
+    'peerDependencyRules',
+    'registrySupportsTimeField',
+    'sideEffectsCacheReadonly',
+    'updateConfig',
+    'warnUnusedOverrides',
+  ];
+  assert.deepEqual(Object.keys(DEPRECATED_V13_SETTINGS).sort(), expectedKeys.slice().sort());
+  assert.match(DEPRECATED_V13_SETTINGS.enableGlobalVirtualStore, /virtualStoreType.*global.*project/);
+  assert.match(DEPRECATED_V13_SETTINGS.catalogPrune, /catalog\.unused: prune/);
+  assert.match(DEPRECATED_V13_SETTINGS.cleanupUnusedCatalogs, /catalog\.unused: prune/);
+  assert.match(DEPRECATED_V13_SETTINGS.warnUnusedOverrides, /overrides\.unused/);
+  assert.match(DEPRECATED_V13_SETTINGS.namedRegistries, /registries/);
+  assert.match(DEPRECATED_V13_SETTINGS.auditLevel, /audit\.level/);
+  assert.match(DEPRECATED_V13_SETTINGS.auditConfig, /"audit"/);
+  assert.match(DEPRECATED_V13_SETTINGS.updateConfig, /"update"/);
+  assert.match(DEPRECATED_V13_SETTINGS.ignoredOptionalDependencies, /overrides.*:optional": "-"/);
+  assert.match(DEPRECATED_V13_SETTINGS.peerDependencyRules, /overrides/);
+  for (const removed of [
+    'dedupePeers',
+    'dedupePeerDependents',
+    'nodeExperimentalPackageMap',
+    'nodePackageMapType',
+    'registrySupportsTimeField',
+    'sideEffectsCacheReadonly',
+  ]) {
+    assert.match(DEPRECATED_V13_SETTINGS[removed], /removed in pnpm 13/i);
+  }
+});
+
+test('isPnpm13OrHigherSpec calibrates pnpm >= 13 ranges including alpha/beta/rc', () => {
+  for (const v13 of [
+    '13.0.0-alpha.0',
+    '13.0.0-alpha.0+sha512.abcd',
+    '13.0.0-beta.1',
+    '13.0.0-rc.0',
+    '13.0.0',
+    '13.2.1',
+    '^13',
+    '^13.0.0',
+    '^13.0.0-alpha.0',
+    '~13.0.0',
+    '>=13',
+    '>=13.0.0',
+    '>=13.0.0-alpha.0 <14.0.0',
+    '13.x',
+    '14.0.0',
+  ]) {
+    assert.equal(isPnpm13OrHigherSpec(v13), true, `expected ${v13} to be >=13`);
+  }
+
+  for (const under13 of [
+    '',
+    null,
+    '11.6.0',
+    '12.5.1',
+    '12.28.0',
+    '12.29.0',
+    '^12.28.0',
+    '~12.28.0',
+    '>=12.28.0',
+    '12.x || 13.x',
+    'latest',
+  ]) {
+    assert.equal(isPnpm13OrHigherSpec(under13), false, `expected ${under13} not to require >=13`);
+  }
+});
+
+test('worked example: pnpm@13.0.0-alpha.0 fails on deprecated keys and passes on virtualStoreType: global', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-v13-worked-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.writeFileSync(
+    path.join(dir, 'package.json'),
+    JSON.stringify({ name: 'worked-v13', packageManager: 'pnpm@13.0.0-alpha.0' }, null, 2)
+  );
+  const workspaceContent = [
+    '# Keep workspace comment intact',
+    'packages:',
+    '  - packages/*',
+    'enableGlobalVirtualStore: true # inline comment',
+    'ignoredOptionalDependencies:',
+    '  - fsevents',
+    '',
+  ].join('\n');
+  const workspacePath = path.join(dir, 'pnpm-workspace.yaml');
+  fs.writeFileSync(workspacePath, workspaceContent);
+
+  const failing = scan({ dir });
+  assert.equal(failing.exitCode, 1);
+  assert.equal(failing.warn.length, 0, shorts(failing.warn));
+  assert.equal(byRule(failing.fail, RULES.PNPM12_UNKNOWN_WORKSPACE_SETTING).length, 0);
+
+  const depFails = byRule(failing.fail, RULES.PNPM13_DEPRECATED_WORKSPACE_SETTING);
+  assert.equal(depFails.length, 2, shorts(depFails));
+
+  const gvs = depFails.find((f) => f.key === 'enableGlobalVirtualStore');
+  assert.equal(gvs.line, 4);
+  assert.match(gvs.message, /virtualStoreType/);
+  assert.match(gvs.message, /ERR_PNPM_UNRECOGNIZED_WORKSPACE_SETTINGS/);
+
+  const opt = depFails.find((f) => f.key === 'ignoredOptionalDependencies');
+  assert.equal(opt.line, 5);
+  assert.match(opt.message, /overrides/);
+  assert.match(opt.message, /"fsevents:optional": "-"/);
+
+  // Never mutates comments, even when --fix runs.
+  applyFixes(failing, { rootDir: dir });
+  assert.equal(fs.readFileSync(workspacePath, 'utf8'), workspaceContent);
+
+  // Migrating to virtualStoreType: global passes cleanly with zero warnings.
+  fs.writeFileSync(
+    workspacePath,
+    ['# Keep workspace comment intact', 'packages:', '  - packages/*', 'virtualStoreType: global', ''].join('\n')
+  );
+  const clean = scan({ dir });
+  assert.equal(clean.exitCode, 0);
+  assert.deepEqual(clean.fail, []);
+  assert.deepEqual(clean.warn, []);
+});
+
+test('deprecated workspace settings warn on <v13 or unpinned projects, handle kebab-case, and never double-fire', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+
+  for (const pkgJson of [
+    { name: 'unpinned' },
+    { name: 'v12-pin', packageManager: 'pnpm@12.28.0' },
+    { name: 'dev-engines-v12', devEngines: { packageManager: { name: 'pnpm', version: '^12.28.0' } } },
+  ]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-v13-warn-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkgJson, null, 2));
+    fs.writeFileSync(
+      path.join(dir, 'pnpm-workspace.yaml'),
+      [
+        'packages:',
+        '  - packages/*',
+        '# comment should stay ignored',
+        'enable-global-virtual-store: true',
+        'warnUnusedOverrides: true',
+        'catalogPrune: true',
+        'cleanupUnusedCatalogs: true',
+        'namedRegistries:',
+        '  acme: https://registry.example.com/',
+        'auditLevel: high',
+        'auditConfig:',
+        '  ignoreGhsas:',
+        '    - GHSA-1234-5678-9012',
+        'updateConfig:',
+        '  ignoreDependencies:',
+        '    - lodash',
+        'peerDependencyRules:',
+        '  ignoreMissing:',
+        '    - react',
+        'dedupePeers: true',
+        'dedupePeerDependents: false',
+        'nodeExperimentalPackageMap: true',
+        'nodePackageMapType: v1',
+        'registrySupportsTimeField: true',
+        'sideEffectsCacheReadonly: true',
+        'ignoredOptionalDependencies:',
+        '  - fsevents',
+        'onlyBuiltDependencies:',
+        '  - esbuild',
+        '',
+      ].join('\n')
+    );
+
+    const result = scan({ dir });
+    assert.equal(result.fail.length, 0, shorts(result.fail));
+    assert.equal(byRule(result.warn, RULES.PNPM12_UNKNOWN_WORKSPACE_SETTING).length, 0);
+
+    const warns = byRule(result.warn, RULES.PNPM13_DEPRECATED_WORKSPACE_SETTING);
+    assert.equal(warns.length, 16, shorts(warns));
+    const kebab = warns.find((w) => w.key === 'enable-global-virtual-store');
+    assert.equal(kebab.line, 4);
+    assert.match(kebab.message, />=12\.28/);
+    assert.match(kebab.message, /13\.0\.0/);
+    assert.match(kebab.message, /virtualStoreType/);
+  }
+});
+
+test('missing pnpm-workspace.yaml and absent packageManager are handled gracefully', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-empty-v13-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.writeFileSync(path.join(dir, 'Dockerfile'), 'FROM node:24-alpine\nRUN pnpm install --frozen-lockfile\n');
+  const result = scan({ dir });
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(result.fail, []);
+  assert.deepEqual(result.warn, []);
+});
+
+test('permissions in BUILD_APPROVAL_KEYS triggers docker-missing-ci-env and pnpm field names v13 replacements', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-perms-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.writeFileSync(
+    path.join(dir, 'package.json'),
+    JSON.stringify(
+      {
+        name: 'perms-app',
+        pnpm: {
+          peerDependencyRules: { ignoreMissing: ['react'] },
+          namedRegistries: { acme: 'https://registry.example.com/' },
+        },
+      },
+      null,
+      2
+    )
+  );
+  fs.writeFileSync(
+    path.join(dir, 'pnpm-workspace.yaml'),
+    ['packages:', '  - packages/*', 'permissions:', '  esbuild:', '    build: true', ''].join('\n')
+  );
+  fs.writeFileSync(
+    path.join(dir, 'Dockerfile'),
+    ['FROM node:24-alpine', 'COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./', 'RUN pnpm install --frozen-lockfile', ''].join('\n')
+  );
+
+  const result = scan({ dir });
+  const ciWarn = byRule(result.warn, RULES.DOCKER_MISSING_CI_ENV);
+  assert.equal(ciWarn.length, 1);
+
+  const pnpmField = byRule(result.fail, RULES.PACKAGE_JSON_PNPM_FIELD);
+  assert.equal(pnpmField.length, 1);
+  assert.match(pnpmField[0].fix, /overrides/);
+  assert.match(pnpmField[0].fix, /registries/);
+  assert.match(pnpmField[0].message, /peerDependencyRules -> /);
+  assert.match(pnpmField[0].message, /namedRegistries -> /);
+});
+
+test('discontinued @pnpm/exe references fail on pnpm >=13 and warn on <13 across manifests, Dockerfiles, and CI', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+
+  const v13Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-exe-v13-'));
+  t.after(() => fs.rmSync(v13Dir, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(v13Dir, '.github', 'workflows'), { recursive: true });
+  fs.writeFileSync(
+    path.join(v13Dir, 'package.json'),
+    JSON.stringify(
+      {
+        name: 'exe-v13',
+        packageManager: '@pnpm/exe@13.0.0-alpha.0',
+        devEngines: {
+          packageManager: [{ name: '@pnpm/exe', version: '^13.0.0' }],
+        },
+        devDependencies: {
+          '@pnpm/exe': '13.0.0-alpha.0',
+        },
+      },
+      null,
+      2
+    )
+  );
+  fs.writeFileSync(
+    path.join(v13Dir, 'Dockerfile'),
+    [
+      'FROM node:24-alpine',
+      'RUN npm uninstall -g @pnpm/exe && npm install -g pnpm@13.0.0-alpha.0',
+      'RUN npm install -g @pnpm/exe@13.0.0-alpha.0',
+      '',
+    ].join('\n')
+  );
+  fs.writeFileSync(
+    path.join(v13Dir, '.github', 'workflows', 'ci.yml'),
+    [
+      'name: CI',
+      'on: push',
+      'jobs:',
+      '  build:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - name: Uninstall old exe',
+      '        run: |',
+      '          # Migrated away from @pnpm/exe@13.0.0-alpha.0',
+      '          npm uninstall -g @pnpm/exe',
+      '      - name: Install exe',
+      '        run: npm install -g @pnpm/exe@13.0.0-alpha.0',
+      '',
+    ].join('\n')
+  );
+
+  const v13Result = scan({ dir: v13Dir });
+  const v13ExeFails = byRule(v13Result.fail, RULES.PNPM13_DISCONTINUED_EXE);
+  assert.equal(v13ExeFails.length, 5, shorts(v13ExeFails));
+  assert.ok(v13ExeFails.some((f) => f.file === 'package.json' && f.key === 'packageManager'));
+  assert.ok(v13ExeFails.some((f) => f.file === 'package.json' && f.key === 'devEngines.packageManager'));
+  assert.ok(v13ExeFails.some((f) => f.file === 'package.json' && f.key === 'devDependencies.@pnpm/exe'));
+  assert.ok(v13ExeFails.some((f) => f.file === 'Dockerfile' && f.line === 3));
+  assert.ok(v13ExeFails.some((f) => f.file === '.github/workflows/ci.yml' && f.line === 12));
+  assert.equal(byRule(v13Result.warn, RULES.PNPM13_DISCONTINUED_EXE).length, 0);
+
+  // On <13 or unpinned, @pnpm/exe references emit WARN (and become FAIL if project pins pnpm >=13).
+  const v12Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-exe-v12-'));
+  t.after(() => fs.rmSync(v12Dir, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(v12Dir, 'package.json'),
+    JSON.stringify({ name: 'exe-v12', packageManager: 'pnpm@12.28.0' }, null, 2)
+  );
+  fs.writeFileSync(path.join(v12Dir, 'Dockerfile'), 'FROM node:24-alpine\nRUN npm install -g @pnpm/exe\n');
+
+  const v12Result = scan({ dir: v12Dir });
+  assert.equal(byRule(v12Result.fail, RULES.PNPM13_DISCONTINUED_EXE).length, 0);
+  const v12ExeWarns = byRule(v12Result.warn, RULES.PNPM13_DISCONTINUED_EXE);
+  assert.equal(v12ExeWarns.length, 1);
+  assert.equal(v12ExeWarns[0].line, 2);
+
+  // Switching the same repo's packageManager pin to pnpm@13.0.0-alpha.0 escalates unpinned @pnpm/exe to FAIL.
+  fs.writeFileSync(
+    path.join(v12Dir, 'package.json'),
+    JSON.stringify({ name: 'exe-v13-pin', packageManager: 'pnpm@13.0.0-alpha.0' }, null, 2)
+  );
+  // Also test subpackage sorted alphabetically before root `package.json` + workflow env/with + composite action.
+  fs.mkdirSync(path.join(v12Dir, 'apps', 'web'), { recursive: true });
+  fs.writeFileSync(
+    path.join(v12Dir, 'apps', 'web', 'package.json'),
+    JSON.stringify({ name: '@app/web', devDependencies: { '@pnpm/exe': '*' } }, null, 2)
+  );
+  fs.mkdirSync(path.join(v12Dir, '.github', 'workflows'), { recursive: true });
+  fs.writeFileSync(
+    path.join(v12Dir, '.github', 'workflows', 'ci.yml'),
+    [
+      'name: CI',
+      'on: push',
+      'env:',
+      '  PNPM_PKG: "@pnpm/exe"',
+      'jobs:',
+      '  build:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - uses: acme/setup@v1',
+      '        with:',
+      '          pkg: "@pnpm/exe"',
+      '',
+    ].join('\n')
+  );
+  const escalated = scan({ dir: v12Dir });
+  assert.equal(byRule(escalated.fail, RULES.PNPM13_DISCONTINUED_EXE).length, 4, shorts(escalated.fail));
+  assert.ok(escalated.fail.some((f) => f.file === 'apps/web/package.json'));
+  assert.ok(escalated.fail.some((f) => f.file === '.github/workflows/ci.yml' && f.line === 4));
+  assert.ok(escalated.fail.some((f) => f.file === '.github/workflows/ci.yml' && f.line === 11));
+
+  // --ignore suppresses v13 rules cleanly.
+  const suppressed = scan({ dir: v12Dir, ignore: [RULES.PNPM13_DISCONTINUED_EXE] });
+  assert.equal(suppressed.exitCode, 0);
+  assert.equal(suppressed.suppressed, 4);
+});
+
+test('pnpm 13-only removed keys stay valid on pnpm 12 pins and fail only on pnpm >= 13 pins', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-v13only-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.writeFileSync(
+    path.join(dir, 'pnpm-workspace.yaml'),
+    ['packages:', '  - packages/*', 'onlyBuiltDependencies:', '  - esbuild', 'scriptsPrependNodePath: false', ''].join('\n')
+  );
+  fs.writeFileSync(
+    path.join(dir, 'package.json'),
+    JSON.stringify({ name: 'v12-legacy', packageManager: 'pnpm@12.29.0' }, null, 2)
+  );
+  const v12 = scan({ dir });
+  assert.equal(v12.fail.length, 0);
+  assert.equal(v12.warn.length, 0);
+
+  fs.writeFileSync(
+    path.join(dir, 'package.json'),
+    JSON.stringify({ name: 'v13-legacy', packageManager: 'pnpm@13.0.0-alpha.0' }, null, 2)
+  );
+  const v13 = scan({ dir });
+  const fails = byRule(v13.fail, RULES.PNPM13_DEPRECATED_WORKSPACE_SETTING);
+  assert.equal(fails.length, 2, shorts(fails));
+  assert.match(fails[0].message, /allowBuilds|permissions/);
+});
+
+test('report footers include pnpm 12.28 release notes URL alongside pnpm 11 and 12 docs', () => {
+  const result = {
+    ok: false,
+    version: '1.6.0',
+    root: '.',
+    mode: 'fail',
+    ignored: [],
+    suppressed: 0,
+    hasWorkspaceYaml: true,
+    scanned: { dockerfiles: 0, workflows: 0, actions: 0, packageJsons: 1 },
+    summary: '1 fail, 0 warn',
+    fail: [{ severity: 'fail', rule: RULES.PNPM13_DEPRECATED_WORKSPACE_SETTING, file: 'pnpm-workspace.yaml', line: 2, short: 'x', message: 'm' }],
+    warn: [],
+    exitCode: 1,
+  };
+  const text = formatText(result);
+  const md = formatMarkdown(result);
+  for (const out of [text, md]) {
+    assert.match(out, /https:\/\/pnpm\.io\/blog\/releases\/11\.0/);
+    assert.match(out, /https:\/\/pnpm\.io\/blog\/whats-different-in-pnpm-12/);
+    assert.match(out, /https:\/\/pnpm\.io\/blog\/releases\/12\.28\.0/);
+  }
 });

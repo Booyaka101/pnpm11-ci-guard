@@ -8,8 +8,9 @@ const { checkDockerfiles } = require('./check-dockerfiles.js');
 const { checkWorkflows } = require('./check-workflows.js');
 const { checkWorkspaceYaml } = require('./check-workspace-yaml.js');
 const { checkPackageJson, BUILD_APPROVAL_KEYS } = require('./check-package-json.js');
+const { checkNpmrc } = require('./check-npmrc.js');
 const { RULES, ALL_RULES, makeFinding, sortFindings } = require('./findings.js');
-const { formatText, formatJson } = require('./report.js');
+const { formatText, formatJson, formatSarif } = require('./report.js');
 
 const VERSION = require('../package.json').version;
 
@@ -45,7 +46,8 @@ function scan(options = {}) {
   const ignored = normalizeIgnore(options.ignore); // validate before doing any work
   const rootDir = resolveRoot(options.dir);
 
-  const { dockerfiles, workflows, actions, packageJsons, errors } = walkProject(rootDir);
+  const { dockerfiles, workflows, actions, packageJsons, npmrcFiles, errors } =
+    walkProject(rootDir);
 
   const workspaceYaml = findWorkspaceYaml(rootDir);
   const hasWorkspaceYaml = workspaceYaml !== null;
@@ -74,11 +76,22 @@ function scan(options = {}) {
     dockerfiles,
     hasWorkspaceYaml,
     hasBuildApproval,
+    pnpmPin: pkgResult.pnpmPin,
   });
-  const workflowResult = checkWorkflows({ rootDir, workflows, actions });
+  const workflowResult = checkWorkflows({
+    rootDir,
+    workflows,
+    actions,
+    pnpmPin: pkgResult.pnpmPin,
+  });
   const workspaceResult = checkWorkspaceYaml({
     rootDir,
     workspaceYaml,
+    pnpmPin: pkgResult.pnpmPin,
+  });
+  const npmrcResult = checkNpmrc({
+    rootDir,
+    npmrcFiles,
     pnpmPin: pkgResult.pnpmPin,
   });
 
@@ -86,7 +99,8 @@ function scan(options = {}) {
     ...pkgResult.findings,
     ...dockerResult.findings,
     ...workflowResult.findings,
-    ...workspaceResult.findings
+    ...workspaceResult.findings,
+    ...npmrcResult.findings
   );
 
   // ---- DETECTION 5 (correlated) --------------------------------------------
@@ -201,7 +215,7 @@ function buildSummary({ fail, warn, scanned, hasWorkspaceYaml, suppressed }) {
     : 'no pnpm-workspace.yaml at root';
   const suppressedText = suppressed > 0 ? `, ${suppressed} suppressed by --ignore` : '';
   if (fail.length === 0 && warn.length === 0) {
-    return `No pnpm v11 issues found and nothing that breaks on v12 — ${scannedText} (${wsText})${suppressedText}.`;
+    return `No pnpm v11 issues found and nothing that breaks on v12 or v13 — ${scannedText} (${wsText})${suppressedText}.`;
   }
   return `${fail.length} fail, ${warn.length} warn${suppressedText} — ${scannedText} (${wsText}).`;
 }
@@ -272,6 +286,7 @@ module.exports = {
   scan,
   formatText,
   formatJson,
+  formatSarif,
   ScanError,
   RULES,
   ALL_RULES,

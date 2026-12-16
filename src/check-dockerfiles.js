@@ -8,11 +8,11 @@ const {
   findPnpmInvocations,
   isInstall,
   isUnsupportedGlobalInstall,
-  usesRemovedResolutionOnly,
-  resolutionOnlyFinding,
-  usesExplicitFrozenLockfileValue,
-  frozenLockfileFinding,
+  checkPnpmInvocationFlags,
   shadowedBuiltinCall,
+  matchDiscontinuedExe,
+  findDiscontinuedExeInCommand,
+  discontinuedExeFinding,
 } = require('./pnpm-commands.js');
 
 const DOCS_V11 = 'https://pnpm.io/blog/releases/11.0';
@@ -34,7 +34,13 @@ const DOCS_PITFALLS = 'https://dev.classmethod.jp/en/articles/pnpm-v10-to-v11-mi
  * @param {boolean} input.hasWorkspaceYaml whether pnpm-workspace.yaml exists at the root
  * @returns {{findings: object[], builtinCalls: {file: string, line: number, name: string, segment: string}[]}}
  */
-function checkDockerfiles({ rootDir, dockerfiles, hasWorkspaceYaml, hasBuildApproval }) {
+function checkDockerfiles({
+  rootDir,
+  dockerfiles,
+  hasWorkspaceYaml,
+  hasBuildApproval,
+  pnpmPin = null,
+}) {
   const findings = [];
   const builtinCalls = [];
 
@@ -53,22 +59,39 @@ function checkDockerfiles({ rootDir, dockerfiles, hasWorkspaceYaml, hasBuildAppr
     for (const instruction of instructions) {
       if (instruction.keyword !== 'ENV' && instruction.keyword !== 'ARG') continue;
       for (const { key, line } of extractAssignedKeys(instruction)) {
-        if (!isIgnoredNpmConfigKey(key)) continue;
-        const renamed = toPnpmConfigKey(key);
-        findings.push(
-          makeFinding({
-            severity: 'warn',
-            rule: RULES.DOCKER_NPM_CONFIG_ENV,
-            file,
-            line,
-            key,
-            context: instruction.keyword,
-            message: `WARN: ${file}:${line}: ${key} is silently ignored by pnpm v11 — rename to ${renamed}`,
-            short: `${file}:${line}: ${instruction.keyword} ${key} — silently ignored by pnpm v11 (rename: ${renamed})`,
-            fix: `Rename to ${renamed}`,
-            docs: DOCS_V11,
-          })
-        );
+        if (isIgnoredNpmConfigKey(key)) {
+          const renamed = toPnpmConfigKey(key);
+          findings.push(
+            makeFinding({
+              severity: 'warn',
+              rule: RULES.DOCKER_NPM_CONFIG_ENV,
+              file,
+              line,
+              key,
+              context: instruction.keyword,
+              message: `WARN: ${file}:${line}: ${key} is silently ignored by pnpm v11 — rename to ${renamed}`,
+              short: `${file}:${line}: ${instruction.keyword} ${key} — silently ignored by pnpm v11 (rename: ${renamed})`,
+              fix: `Rename to ${renamed}`,
+              docs: DOCS_V11,
+            })
+          );
+        }
+      }
+      for (const part of instruction.physicalLines) {
+        const exeHit = matchDiscontinuedExe(part.text);
+        if (exeHit) {
+          findings.push(
+            discontinuedExeFinding({
+              file,
+              line: part.line,
+              context: instruction.keyword,
+              key: '@pnpm/exe',
+              ref: exeHit.ref,
+              spec: exeHit.spec,
+              pnpmPin,
+            })
+          );
+        }
       }
     }
 
@@ -106,19 +129,35 @@ function checkDockerfiles({ rootDir, dockerfiles, hasWorkspaceYaml, hasBuildAppr
           );
         }
 
-        if (usesRemovedResolutionOnly(invocation)) {
-          findings.push(resolutionOnlyFinding({ file, line, context: 'RUN' }));
-        }
-
-        const frozenValue = usesExplicitFrozenLockfileValue(invocation);
-        if (frozenValue) {
-          findings.push(frozenLockfileFinding({ file, line, context: 'RUN', ...frozenValue }));
-        }
+        findings.push(
+          ...checkPnpmInvocationFlags(invocation, { file, line, context: 'RUN', pnpmPin })
+        );
 
         const builtin = shadowedBuiltinCall(invocation);
         if (builtin) builtinCalls.push({ file, line, name: builtin, segment: invocation.segment });
 
         if (!installInstruction && isInstall(invocation)) installInstruction = instruction;
+      }
+
+      let exeSearchFrom = 0;
+      for (const exeHit of findDiscontinuedExeInCommand(shell)) {
+        const located = locateSegmentLine(
+          instruction,
+          { segment: exeHit.segment, subcommand: null },
+          exeSearchFrom
+        );
+        exeSearchFrom = located.nextIndex;
+        findings.push(
+          discontinuedExeFinding({
+            file,
+            line: located.line,
+            context: 'RUN',
+            key: '@pnpm/exe',
+            ref: exeHit.ref,
+            spec: exeHit.spec,
+            pnpmPin,
+          })
+        );
       }
     }
 

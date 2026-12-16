@@ -16,6 +16,13 @@ const RULES = {
   PNPM12_FROZEN_LOCKFILE_VALUE: 'pnpm12-frozen-lockfile-value',
   PNPM12_UNKNOWN_WORKSPACE_SETTING: 'pnpm12-unknown-workspace-setting',
   PNPM12_SSH_GIT_DEPENDENCY: 'pnpm12-ssh-git-dependency',
+  PNPM13_DEPRECATED_WORKSPACE_SETTING: 'pnpm13-deprecated-workspace-setting',
+  PNPM13_DISCONTINUED_EXE: 'pnpm13-discontinued-exe',
+  PNPM13_LOCKFILE_V9: 'pnpm13-lockfile-v9',
+  PNPM13_OVERRIDE_VERSION_REF: 'pnpm13-override-version-ref',
+  PNPM13_REMOVED_ENV_COMMAND: 'pnpm13-removed-env-command',
+  PNPM13_REMOVED_CLI_FLAG: 'pnpm13-removed-cli-flag',
+  PNPM13_UNSCOPED_NPMRC_AUTH: 'pnpm13-unscoped-npmrc-auth',
 };
 
 /** Every rule id, for `--ignore` validation and `--help` output. */

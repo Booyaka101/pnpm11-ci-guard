@@ -1,0 +1,13 @@
+{
+  "name": "@acme/storefront",
+  "version": "5.0.0",
+  "private": true,
+  "packageManager": "pnpm@13.0.0-alpha.0",
+  "scripts": {
+    "build": "vite build",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@pnpm/exe": "13.0.0-alpha.0"
+  }
+}

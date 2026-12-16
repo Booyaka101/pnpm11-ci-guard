@@ -1,6 +1,6 @@
 name: pnpm11-ci-guard
 # Marketplace rejects a description of 125 characters or more.
-description: 'Catch the pnpm v11 and v12 migrations in your Dockerfiles and CI workflows, where pnpm''s own codemod never looks.'
+description: 'Catch pnpm v11, v12, and v13 migrations in Dockerfiles and CI workflows, where pnpm''s own codemod never looks.'
 author: Booyaka101
 
 branding:
