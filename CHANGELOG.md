@@ -3,6 +3,77 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-16
+
+### Added
+
+- **`pnpm13-deprecated-workspace-setting` (FAIL or WARN).** Flags all 16 workspace keys
+  deprecated in pnpm 12.28.0 and removed in pnpm 13.0.0-alpha.0 (`enableGlobalVirtualStore`,
+  `catalogPrune`, `cleanupUnusedCatalogs`, `warnUnusedOverrides`, `namedRegistries`,
+  `auditLevel`, `auditConfig`, `updateConfig`, `ignoredOptionalDependencies`,
+  `peerDependencyRules`, `dedupePeers`, `dedupePeerDependents`, `nodeExperimentalPackageMap`,
+  `nodePackageMapType`, `registrySupportsTimeField`, and `sideEffectsCacheReadonly`) with
+  exact replacement guidance, normalizing camelCase and kebab-case via `toCamelCase`. Fires
+  as `FAIL` when `packageManager` or `devEngines.packageManager` pins pnpm `>=13`
+  (including prereleases like `13.0.0-alpha.0`), and `WARN` otherwise (noting it warns in
+  `>=12.28` and fails in `13.0.0`). On pnpm `>=13` pins, also catches the additional v10/v12
+  keys removed in pnpm 13 (`onlyBuiltDependencies`, `onlyBuiltDependenciesFile`,
+  `neverBuiltDependencies`, `ignoredBuiltDependencies`, `enablePnp`, `npmPath`, `unsafePerm`,
+  `useBetaCli`, `scriptsPrependNodePath`, and `projectScopedOptionalPeers`) while keeping
+  them recognized under pnpm 12 pins.
+- **`pnpm13-discontinued-exe` (FAIL or WARN).** Detects discontinued `@pnpm/exe`
+  references across `package.json` (`packageManager`, `devEngines`, dependency maps, and
+  `scripts`), Dockerfile `ENV`/`ARG`/`RUN` instructions, GitHub Actions workflows, and
+  composite actions, recommending `pnpm` instead while ignoring uninstall cleanup commands
+  such as `npm uninstall -g @pnpm/exe`. Fails when targeting pnpm `>=13` and warns otherwise.
+- **`pnpm13-lockfile-v9` (FAIL or WARN).** Flags `lockfile.format: v9` in
+  `pnpm-workspace.yaml` (case-insensitive) with exact line lookup, failing on pnpm `>=13`
+  pins and warning otherwise.
+- **`pnpm13-override-version-ref` (FAIL or WARN).** Flags `$`-prefixed version references
+  in flat `overrides` and structured `overrides.rules` in `pnpm-workspace.yaml`
+  (`ERR_PNPM_OVERRIDE_VERSION_REFERENCE`), recommending `catalog:` in both dependency and
+  override.
+- **`pnpm13-removed-env-command` (FAIL or WARN).** Detects `pnpm env` invocations in
+  Dockerfiles, GitHub Actions workflows, composite actions, and `package.json#scripts`
+  (`ERR_PNPM_ENV_REMOVED`), recommending `pnpm runtime set node <version> -g`,
+  `pnpm runtime unset node -g`, and `pnpm view node versions`, while ignoring `env VAR=1
+  pnpm ...` prefixes and `pnpm run env`.
+- **`pnpm13-removed-cli-flag` (FAIL or WARN).** Detects `--node-experimental-package-map`
+  (recommending `nodePackageMap.mode`) and `--side-effects-cache-readonly` (recommending
+  `sideEffectsCache.write: false`) in Dockerfiles, workflows, composite actions, and
+  `package.json#scripts`, ignoring arguments after `--`.
+- **`pnpm13-unscoped-npmrc-auth` (FAIL or WARN).** Discovers `.npmrc` and `auth.ini` files
+  and flags unscoped `_authToken`, `_auth`, `username`, `_password`, `tokenHelper`, `cert`,
+  and `key` entries (`ERR_PNPM_UNSCOPED_AUTH`), deriving registry-scoped key suggestions
+  from any `registry=` setting in the same file (defaulting to `//registry.npmjs.org/:<key>`)
+  while never emitting secret values in findings, JSON, or SARIF.
+- **SARIF 2.1.0 output (`--sarif` and `formatSarif`).** Adds `src/sarif.js` and the `--sarif`
+  CLI flag (mutually exclusive with `--json`) emitting SchemaStore SARIF 2.1.0 JSON with
+  rule descriptors for all 19 rules, normalized POSIX artifact URIs, optional line regions,
+  and programmatic `formatSarif` export from `src/index.js` and `src/report.js`.
+- **`permissions` in `BUILD_APPROVAL_KEYS`.** Recognizes pnpm 12.15+/13 `permissions`
+  alongside `allowBuilds` when checking `docker-missing-ci-env`.
+- **`examples/v13-project`.** Runnable demo for the pnpm 12.28+ to pnpm 13 checks.
+
+### Changed
+
+- **Expanded `package.json#scripts` CLI flag scanning.** `pnpm12-resolution-only` and
+  `pnpm12-frozen-lockfile-value` now also scan `package.json#scripts` alongside Dockerfiles,
+  workflows, and composite actions via a shared invocation checker in `src/pnpm-commands.js`.
+
+- **pnpm 12.29.0 / 13.0.0-alpha.0 workspace settings snapshot.** Updated `src/pnpm-settings.js`
+  to `2026-12-11` (`12.29.0 / 13.0.0-alpha.0`), adding `editor`, `ghReleaseTools`,
+  `globalPackagesConfig`, `projectScopedOptionalPeers`, `referenceTime`,
+  `symlinkedLockfileTargetDirs`, and `warnUnusedOverrides`, plus machine-refused keys (`ci`,
+  `globalPackagesConfig`, `globalShims`, `otp`, `symlinkedLockfileTargetDirs`, `tools`).
+- **`package-json-pnpm-field` pnpm 13 guidance.** Inspects deprecated keys found inside
+  `package.json#pnpm` against `DEPRECATED_V13_SETTINGS` so fix messages name the pnpm 13
+  replacement target (such as `overrides` or `registries`) instead of advising a verbatim
+  copy to `pnpm-workspace.yaml`.
+- **Report footers and CLI help.** Added `https://pnpm.io/blog/releases/12.28.0` to text,
+  Markdown summary, and CLI help footers, and updated `examples/clean-project/pnpm-workspace.yaml`
+  to use non-deprecated `overrides` and `allowBuilds`.
+
 ## [1.5.0] - 2026-12-05
 
 ### Added
