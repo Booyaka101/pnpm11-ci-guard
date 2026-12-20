@@ -45,11 +45,13 @@ function formatText(result, opts = {}) {
   if (result.fail.length === 0 && result.warn.length === 0) {
     out.push(paint('=== OK ===', 'green', color));
     out.push(`  ${result.summary}`);
+    appendLiveVerifySection(out, result.verification, color);
     return out.join('\n');
   }
 
   out.push('');
   out.push(paint(result.summary, 'bold', color));
+  appendLiveVerifySection(out, result.verification, color);
   if (result.mode === 'warn' && result.fail.length > 0) {
     out.push(paint('  (mode=warn — exiting 0 despite FAIL findings)', 'dim', color));
   }
@@ -62,6 +64,24 @@ function formatText(result, opts = {}) {
   );
 
   return out.join('\n');
+}
+
+function appendLiveVerifySection(out, verification, color) {
+  if (!verification) return;
+  out.push('');
+  out.push(paint('=== LIVE VERIFY ===', 'bold', color));
+  if (!verification.available) {
+    out.push(`  verify-with ${verification.requested}: unavailable (${verification.reason})`);
+    return;
+  }
+  out.push(
+    `  verify-with ${verification.requested} (${verification.binary}, pnpm ${verification.actualVersion}): ` +
+      `${verification.status} (${verification.confirmed.length} confirmed, ` +
+      `${verification.liveOnly.length} live-only, ${verification.staticOnly.length} static-only)`
+  );
+  for (const item of verification.staticOnly) {
+    out.push(`  static-only: ${item.short}`);
+  }
 }
 
 /**
@@ -86,6 +106,7 @@ function formatJson(result) {
       summary: result.summary,
       fail: result.fail,
       warn: result.warn,
+      ...(result.verification ? { verification: result.verification } : {}),
       exitCode: result.exitCode,
     },
     null,

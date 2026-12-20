@@ -125,6 +125,83 @@ const REMOVED_V13_ONLY_SETTINGS = {
   useBetaCli: 'removed in pnpm 13 (remove it)',
 };
 
+// Structured codemod descriptors for pnpm-workspace.yaml settings deprecated or removed in v13.
+// Keys absent from this map require manual semantic migration and are never auto-rewritten.
+const WORKSPACE_SETTING_CODEMODS = Object.freeze({
+  enableGlobalVirtualStore: Object.freeze({
+    kind: 'bool-to-enum',
+    target: 'virtualStoreType',
+    whenTrue: 'global',
+    whenFalse: 'project',
+  }),
+  auditLevel: Object.freeze({
+    kind: 'nest-scalar',
+    parent: 'audit',
+    child: 'level',
+  }),
+  auditConfig: Object.freeze({
+    kind: 'rename-mapping',
+    target: 'audit',
+    childRenames: Object.freeze({ ignoreGhsas: 'ignore' }),
+  }),
+  updateConfig: Object.freeze({
+    kind: 'rename-mapping',
+    target: 'update',
+    childRenames: Object.freeze({ ignoreDependencies: 'ignoreDeps' }),
+  }),
+  nodePackageMapType: Object.freeze({
+    kind: 'nest-scalar',
+    parent: 'nodePackageMap',
+    child: 'type',
+  }),
+  sideEffectsCacheReadonly: Object.freeze({
+    kind: 'bool-to-nested-when-true',
+    parent: 'sideEffectsCache',
+    child: 'write',
+    whenTrue: 'false',
+  }),
+  dedupePeers: Object.freeze({
+    kind: 'bool-to-nested-when-true',
+    parent: 'lockfile',
+    child: 'format',
+    whenTrue: 'v13',
+  }),
+  ignoredOptionalDependencies: Object.freeze({
+    kind: 'ignored-optional-to-overrides',
+  }),
+  catalogPrune: Object.freeze({
+    kind: 'bool-to-structured-field',
+    parent: 'catalog',
+    entriesKey: 'entries',
+    child: 'unused',
+    whenTrue: 'prune',
+    whenFalse: 'ignore',
+  }),
+  cleanupUnusedCatalogs: Object.freeze({
+    kind: 'bool-to-structured-field',
+    parent: 'catalog',
+    entriesKey: 'entries',
+    child: 'unused',
+    whenTrue: 'prune',
+    whenFalse: 'ignore',
+  }),
+  warnUnusedOverrides: Object.freeze({
+    kind: 'bool-to-structured-field',
+    parent: 'overrides',
+    entriesKey: 'rules',
+    child: 'unused',
+    whenTrue: 'warn',
+    whenFalse: 'ignore',
+  }),
+  dedupePeerDependents: Object.freeze({ kind: 'remove' }),
+  enablePnp: Object.freeze({ kind: 'remove' }),
+  npmPath: Object.freeze({ kind: 'remove' }),
+  projectScopedOptionalPeers: Object.freeze({ kind: 'remove' }),
+  scriptsPrependNodePath: Object.freeze({ kind: 'remove' }),
+  unsafePerm: Object.freeze({ kind: 'remove' }),
+  useBetaCli: Object.freeze({ kind: 'remove' }),
+});
+
 // pnpm skips the JSON-schema directive before it classifies anything.
 const SCHEMA_KEY = '$schema';
 
@@ -201,6 +278,12 @@ function getRemovedV13OnlySetting(key) {
   return lookupSettingMap(REMOVED_V13_ONLY_SETTINGS, key);
 }
 
+function getWorkspaceSettingCodemod(key) {
+  const camel = toCamelCase(key);
+  if (!Object.prototype.hasOwnProperty.call(WORKSPACE_SETTING_CODEMODS, camel)) return null;
+  return { key: camel, ...WORKSPACE_SETTING_CODEMODS[camel] };
+}
+
 function isV13ComparatorBranch(branch) {
   const hyphen = /^(.+?)\s+-\s+(.+)$/.exec(branch);
   if (hyphen) return isV13ComparatorToken(hyphen[1]);
@@ -257,6 +340,7 @@ module.exports = {
   REFUSED_SETTINGS,
   DEPRECATED_V13_SETTINGS,
   REMOVED_V13_ONLY_SETTINGS,
+  WORKSPACE_SETTING_CODEMODS,
   SCHEMA_KEY,
   NEAR_MISS_DISTANCE,
   toCamelCase,
@@ -265,6 +349,7 @@ module.exports = {
   closestKnownSetting,
   getDeprecatedV13Setting,
   getRemovedV13OnlySetting,
+  getWorkspaceSettingCodemod,
   isPnpm13OrHigherSpec,
   isPnpm13Pin,
 };

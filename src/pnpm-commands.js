@@ -494,6 +494,7 @@ module.exports = {
   removedV13CliFlagFinding,
   checkPnpmInvocationFlags,
   shadowedBuiltinCall,
+  isUninstallSegment,
   matchDiscontinuedExe,
   findDiscontinuedExeInCommand,
   discontinuedExeFinding,

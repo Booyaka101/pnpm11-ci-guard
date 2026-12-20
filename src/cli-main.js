@@ -22,6 +22,7 @@ OPTIONS
                       warn = report everything, always exit 0
   --fix               Rewrite what can be fixed safely, then report the rest
   --fix-dry-run       Show exactly what --fix would change, without writing
+  --verify-with <ver> Differential config check against a live pnpm binary or version
   --ignore <rules>    Comma-separated rule ids to suppress
   --json              Print machine-readable JSON: { fail: [...], warn: [...] }
   --sarif             Print SARIF 2.1.0 JSON for GitHub Code Scanning
@@ -57,14 +58,21 @@ CHECKS (v12.28+ to v13)
   FAIL  pnpm13-unscoped-npmrc-auth           unscoped auth in .npmrc or auth.ini fails in v13
 
 ALWAYS
-  WARN  unreadable-input                 malformed YAML/JSON — reported, never fatal
+  WARN  unreadable-input                 malformed YAML/JSON - reported, never fatal
+  WARN  live-verify-diff                 differential finding from --verify-with live pnpm probe
 
 AUTOFIXABLE
-  docker-npm-config-env, workflow-npm-config-env, docker-missing-workspace-copy.
-  The 'pnpm' field is migrated by pnpm's own codemod: pnpx codemod run pnpm-v10-to-v11
-  The v12 and v13 rules are deliberately not autofixable: swapping --resolution-only for a
-  \`pnpm peers check\` step, migrating deprecated workspace keys, or replacing @pnpm/exe
-  changes build behaviour or config semantics and stays a human review step.
+  Verified multi-hop span-preserving codemods across Dockerfiles, workflows, and
+  pnpm-workspace.yaml:
+    docker-npm-config-env, workflow-npm-config-env, docker-missing-workspace-copy,
+    pnpm12-frozen-lockfile-value, pnpm12-unknown-workspace-setting (near-miss typos),
+    pnpm13-deprecated-workspace-setting (deterministic migrations), pnpm13-lockfile-v9,
+    pnpm13-discontinued-exe, pnpm13-removed-env-command (global use/add and remote list).
+  Every rewrite is re-scanned in memory before acceptance or writing; unverified edits
+  are rejected and reported under COULD NOT FIX.
+  The 'pnpm' field is migrated by pnpm's own codemod: pnpx codemod run pnpm-v10-to-v11.
+  Semantic changes (such as --resolution-only, peerDependencyRules, namedRegistries, or
+  package.json edits) stay a human review step.
 
 EXIT CODES
   0  no FAIL findings (or --mode warn)
@@ -76,6 +84,7 @@ EXAMPLES
   npx pnpm11-ci-guard --fix-dry-run
   npx pnpm11-ci-guard --fix && git diff
   npx pnpm11-ci-guard --dir ./services/api --ignore docker-missing-ci-env
+  npx pnpm11-ci-guard --verify-with 12.29.0
   npx pnpm11-ci-guard --json | jq '.fail[].message'
   npx pnpm11-ci-guard --sarif > pnpm11-ci-guard.sarif
 
@@ -86,6 +95,7 @@ const KNOWN_FLAGS = new Set([
   '--dir',
   '--mode',
   '--ignore',
+  '--verify-with',
   '--fix',
   '--fix-dry-run',
   '--json',
@@ -103,6 +113,7 @@ const VALUE_FLAG_KEYS = {
   '--dir': 'dir',
   '--mode': 'mode',
   '--ignore': 'ignore',
+  '--verify-with': 'verifyWith',
 };
 
 /**
@@ -115,6 +126,7 @@ function parseArgs(argv) {
     dir: '.',
     mode: 'fail',
     ignore: '',
+    verifyWith: null,
     fix: false,
     fixDryRun: false,
     json: false,
@@ -161,8 +173,8 @@ function parseArgs(argv) {
       continue;
     }
 
-    // --dir=path / --mode=warn / --ignore=a,b
-    const eq = /^(--dir|--mode|--ignore)=(.*)$/.exec(arg);
+    // --dir=path / --mode=warn / --ignore=a,b / --verify-with=12.29.0
+    const eq = /^(--dir|--mode|--ignore|--verify-with)=(.*)$/.exec(arg);
     if (eq) {
       if (eq[2] === '') throw new UsageError(`Missing value for ${eq[1]}`);
       opts[VALUE_FLAG_KEYS[eq[1]]] = eq[2];
@@ -244,7 +256,12 @@ function runCli(argv, io = {}) {
     return exit(0);
   }
 
-  const scanOptions = { dir: opts.dir, mode: opts.mode, ignore: opts.ignore };
+  const scanOptions = {
+    dir: opts.dir,
+    mode: opts.mode,
+    ignore: opts.ignore,
+    verifyWith: opts.verifyWith,
+  };
 
   let result;
   try {

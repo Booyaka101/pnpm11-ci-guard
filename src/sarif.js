@@ -116,6 +116,11 @@ const RULE_METADATA = Object.freeze({
     defaultLevel: 'warning',
     helpUri: DOCS_V13,
   }),
+  'live-verify-diff': Object.freeze({
+    shortDescription: 'Differential result from --verify-with live pnpm binary config probe',
+    defaultLevel: 'warning',
+    helpUri: INFORMATION_URI,
+  }),
 });
 
 function mapSeverityToLevel(severity) {

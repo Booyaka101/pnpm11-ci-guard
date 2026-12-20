@@ -9,6 +9,7 @@ const { checkWorkflows } = require('./check-workflows.js');
 const { checkWorkspaceYaml } = require('./check-workspace-yaml.js');
 const { checkPackageJson, BUILD_APPROVAL_KEYS } = require('./check-package-json.js');
 const { checkNpmrc } = require('./check-npmrc.js');
+const { verifyWithLivePnpm, parseVerifySpec } = require('./verify-live.js');
 const { RULES, ALL_RULES, makeFinding, sortFindings } = require('./findings.js');
 const { formatText, formatJson, formatSarif } = require('./report.js');
 
@@ -44,6 +45,7 @@ class ScanError extends Error {
 function scan(options = {}) {
   const mode = normalizeMode(options.mode);
   const ignored = normalizeIgnore(options.ignore); // validate before doing any work
+  const verifySpec = normalizeVerifyWith(options.verifyWith);
   const rootDir = resolveRoot(options.dir);
 
   const { dockerfiles, workflows, actions, packageJsons, npmrcFiles, errors } =
@@ -114,6 +116,19 @@ function scan(options = {}) {
     })
   );
 
+  let verification = null;
+  if (verifySpec) {
+    const live = verifyWithLivePnpm({
+      rootDir,
+      spec: verifySpec,
+      staticFindings: findings,
+      runner: options.verifyRunner,
+    });
+    findings.push(...live.findings);
+    const { findings: _liveFindings, ...verificationSummary } = live;
+    verification = verificationSummary;
+  }
+
   const kept = findings.filter((f) => !ignored.has(f.rule));
   const suppressed = findings.length - kept.length;
 
@@ -135,9 +150,12 @@ function scan(options = {}) {
     ignored: [...ignored].sort(),
     suppressed,
     hasWorkspaceYaml,
+    hasBuildApproval,
+    pnpmPin: pkgResult.pnpmPin,
     scanned,
     fail,
     warn,
+    ...(verification ? { verification } : {}),
     summary: buildSummary({ fail, warn, scanned, hasWorkspaceYaml, suppressed }),
     exitCode: mode === 'fail' && fail.length > 0 ? 1 : 0,
   };
@@ -229,6 +247,15 @@ function normalizeMode(mode) {
   return value;
 }
 
+function normalizeVerifyWith(spec) {
+  if (spec === undefined || spec === null || spec === '') return null;
+  try {
+    return parseVerifySpec(String(spec)).raw;
+  } catch (err) {
+    throw new ScanError(err.message, 'BAD_VERIFY_WITH');
+  }
+}
+
 function resolveRoot(dir) {
   const target = dir === undefined || dir === null || dir === '' ? '.' : String(dir);
   const abs = path.resolve(target);
@@ -284,6 +311,7 @@ function fileExists(absPath) {
 
 module.exports = {
   scan,
+  verifyWithLivePnpm,
   formatText,
   formatJson,
   formatSarif,
