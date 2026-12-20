@@ -3,6 +3,29 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-20
+
+### Added
+
+- **Verified multi-hop span-preserving codemods (`src/fix.js`, `src/pnpm-settings.js`).**
+  Expanded `--fix` and `--fix-dry-run` across v11, v12, and v13 rules in Dockerfiles,
+  GitHub workflows/composite actions, and `pnpm-workspace.yaml` (explicit `--frozen-lockfile`
+  values, `@pnpm/exe` -> `pnpm`, deterministic global `pnpm env` -> `pnpm runtime`/`pnpm view`,
+  near-miss workspace setting typos, `lockfile.format: v9` -> `v13`, and deterministic v13
+  workspace migrations including chained typo -> v13 hops), preserving surrounding comments,
+  formatting, spans, ordering, and CRLF line endings. Added pure in-memory checker entrypoints
+  (`checkDockerfileSource`, `checkWorkflowSource`, `checkWorkspaceYamlSource`) and a mandatory
+  closed-loop verification guardrail: every candidate rewrite is re-scanned in memory before
+  acceptance, rejecting parse errors, unresolved target findings, or newly introduced
+  unfixable findings without writing to disk.
+- **Opt-in `--verify-with <pnpm-version>` live binary differential config check (`src/verify-live.js`, `src/cli-main.js`, `src/index.js`, `src/findings.js`, `src/report.js`, `src/sarif.js`).**
+  Runs a strictly read-only `pnpm config list --json` via local `pnpm`, `corepack pnpm@<ver>`,
+  or an explicit binary path (`shell: false` with safe Windows `.cmd` shim unwrapping), diffs
+  live pnpm errors and warnings against static config findings (`confirmed`, `liveOnly`,
+  `staticOnly`), surfaces `live-verify-diff` findings in terminal, JSON, and SARIF outputs,
+  and degrades gracefully when the requested binary is unavailable or times out.
+- **Rebuilt `dist/action.js` bundle and added `test/verified-codemods.test.js` and `test/verify-live.test.js`** (205 tests total).
+
 ## [1.6.0] - 2026-12-16
 
 ### Added
