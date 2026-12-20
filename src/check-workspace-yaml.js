@@ -46,12 +46,7 @@ const DOCS_V13 = 'https://github.com/pnpm/pnpm/releases/tag/v13.0.0-alpha.0';
  * @param {{source: string, spec: string|null}|null} input.pnpmPin
  * @returns {{findings: object[]}}
  */
-function checkWorkspaceYaml({ rootDir, workspaceYaml, pnpmPin }) {
-  if (!workspaceYaml) return { findings: [] };
-
-  const file = relPath(rootDir, workspaceYaml);
-  const source = readTextFile(workspaceYaml);
-
+function checkWorkspaceYamlSource({ file, source, pnpmPin = null }) {
   if (source === null) return { findings: [unreadableFileFinding(file)] };
 
   let doc;
@@ -120,6 +115,14 @@ function checkWorkspaceYaml({ rootDir, workspaceYaml, pnpmPin }) {
   }
 
   return { findings };
+}
+
+function checkWorkspaceYaml({ rootDir, workspaceYaml, pnpmPin }) {
+  if (!workspaceYaml) return { findings: [] };
+
+  const file = relPath(rootDir, workspaceYaml);
+  const source = readTextFile(workspaceYaml);
+  return checkWorkspaceYamlSource({ file, source, pnpmPin });
 }
 
 function isPlainObject(value) {
@@ -424,4 +427,10 @@ function parseYamlMappingKey(trimmed) {
   return trimmed.slice(0, sep.index).trim();
 }
 
-module.exports = { checkWorkspaceYaml };
+module.exports = {
+  checkWorkspaceYaml,
+  checkWorkspaceYamlSource,
+  locateTopLevelYamlKey,
+  locateNestedYamlKey,
+  parseYamlMappingKey,
+};

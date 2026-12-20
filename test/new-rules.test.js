@@ -359,14 +359,15 @@ test('the v11 to v12 rules can be suppressed like any other', () => {
   assert.equal(result.suppressed, 2);
 });
 
-test('--fix never touches a v11 to v12 finding', () => {
+test('--fix fixes deterministic v12 typos while leaving semantic v12 rules untouched', () => {
   const result = scan({ dir: fixture('v12-pinned') });
   const fixResult = applyFixes(result, { rootDir: fixture('v12-pinned'), dryRun: true });
 
-  assert.equal(fixResult.changed.length, 0);
+  assert.equal(fixResult.changed.length, 1);
+  assert.equal(fixResult.changed[0].file, 'pnpm-workspace.yaml');
+  assert.equal(fixResult.changed[0].edits[0].rule, 'pnpm12-unknown-workspace-setting');
   assert.deepEqual(fixResult.unfixable.map((f) => f.rule).sort(), [
     'pnpm12-resolution-only',
-    'pnpm12-unknown-workspace-setting',
   ]);
 });
 
@@ -570,14 +571,15 @@ test('workflow, composite action, and multi-line Dockerfile detect explicit --fr
   const action = frozenFails.find((f) => f.file === '.github/actions/deps/action.yml');
   assert.equal(action.line, 7);
 
-  // --ignore suppresses it and --fix leaves it untouched.
+  // --ignore suppresses it and --fix verifies and repairs all 4 sites across 3 files.
   const suppressed = scan({ dir, ignore: RULES.PNPM12_FROZEN_LOCKFILE_VALUE });
   assert.equal(suppressed.exitCode, 0);
   assert.equal(suppressed.suppressed, 4);
 
   const fixResult = applyFixes(result, { rootDir: dir, dryRun: true });
-  assert.equal(fixResult.changed.length, 0);
-  assert.equal(fixResult.unfixable.length, 4);
+  assert.equal(fixResult.changed.length, 3);
+  assert.equal(fixResult.unfixable.length, 0);
+  assert.equal(fixResult.skipped.length, 0);
 });
 
 test('pnpm 12.29 / 13.0.0-alpha.0 workspace settings snapshot recognises all new keys and normalises kebab-case', (t) => {
@@ -873,9 +875,20 @@ test('worked example: pnpm@13.0.0-alpha.0 fails on deprecated keys and passes on
   assert.match(opt.message, /overrides/);
   assert.match(opt.message, /"fsevents:optional": "-"/);
 
-  // Never mutates comments, even when --fix runs.
-  applyFixes(failing, { rootDir: dir });
-  assert.equal(fs.readFileSync(workspacePath, 'utf8'), workspaceContent);
+  // --fix migrates both deprecated settings while preserving leading and inline comments.
+  const fixed = applyFixes(failing, { rootDir: dir });
+  assert.equal(fixed.changed.length, 1);
+  assert.equal(fixed.skipped.length, 0);
+  const rewritten = fs.readFileSync(workspacePath, 'utf8');
+  assert.match(rewritten, /^# Keep workspace comment intact$/m);
+  assert.match(rewritten, /^virtualStoreType: global # inline comment$/m);
+  assert.match(rewritten, /^overrides:\n  "fsevents:optional": "-"$/m);
+
+  // Post-fix workspace passes cleanly with zero warnings.
+  const cleanAfterFix = scan({ dir });
+  assert.equal(cleanAfterFix.exitCode, 0);
+  assert.deepEqual(cleanAfterFix.fail, []);
+  assert.deepEqual(cleanAfterFix.warn, []);
 
   // Migrating to virtualStoreType: global passes cleanly with zero warnings.
   fs.writeFileSync(

@@ -4258,6 +4258,7 @@ const RULES = {
   PNPM13_REMOVED_ENV_COMMAND: 'pnpm13-removed-env-command',
   PNPM13_REMOVED_CLI_FLAG: 'pnpm13-removed-cli-flag',
   PNPM13_UNSCOPED_NPMRC_AUTH: 'pnpm13-unscoped-npmrc-auth',
+  LIVE_VERIFY_DIFF: 'live-verify-diff',
 };
 
 /** Every rule id, for `--ignore` validation and `--help` output. */
@@ -4847,6 +4848,7 @@ module.exports = {
   removedV13CliFlagFinding,
   checkPnpmInvocationFlags,
   shadowedBuiltinCall,
+  isUninstallSegment,
   matchDiscontinuedExe,
   findDiscontinuedExeInCommand,
   discontinuedExeFinding,
@@ -4982,6 +4984,83 @@ const REMOVED_V13_ONLY_SETTINGS = {
   useBetaCli: 'removed in pnpm 13 (remove it)',
 };
 
+// Structured codemod descriptors for pnpm-workspace.yaml settings deprecated or removed in v13.
+// Keys absent from this map require manual semantic migration and are never auto-rewritten.
+const WORKSPACE_SETTING_CODEMODS = Object.freeze({
+  enableGlobalVirtualStore: Object.freeze({
+    kind: 'bool-to-enum',
+    target: 'virtualStoreType',
+    whenTrue: 'global',
+    whenFalse: 'project',
+  }),
+  auditLevel: Object.freeze({
+    kind: 'nest-scalar',
+    parent: 'audit',
+    child: 'level',
+  }),
+  auditConfig: Object.freeze({
+    kind: 'rename-mapping',
+    target: 'audit',
+    childRenames: Object.freeze({ ignoreGhsas: 'ignore' }),
+  }),
+  updateConfig: Object.freeze({
+    kind: 'rename-mapping',
+    target: 'update',
+    childRenames: Object.freeze({ ignoreDependencies: 'ignoreDeps' }),
+  }),
+  nodePackageMapType: Object.freeze({
+    kind: 'nest-scalar',
+    parent: 'nodePackageMap',
+    child: 'type',
+  }),
+  sideEffectsCacheReadonly: Object.freeze({
+    kind: 'bool-to-nested-when-true',
+    parent: 'sideEffectsCache',
+    child: 'write',
+    whenTrue: 'false',
+  }),
+  dedupePeers: Object.freeze({
+    kind: 'bool-to-nested-when-true',
+    parent: 'lockfile',
+    child: 'format',
+    whenTrue: 'v13',
+  }),
+  ignoredOptionalDependencies: Object.freeze({
+    kind: 'ignored-optional-to-overrides',
+  }),
+  catalogPrune: Object.freeze({
+    kind: 'bool-to-structured-field',
+    parent: 'catalog',
+    entriesKey: 'entries',
+    child: 'unused',
+    whenTrue: 'prune',
+    whenFalse: 'ignore',
+  }),
+  cleanupUnusedCatalogs: Object.freeze({
+    kind: 'bool-to-structured-field',
+    parent: 'catalog',
+    entriesKey: 'entries',
+    child: 'unused',
+    whenTrue: 'prune',
+    whenFalse: 'ignore',
+  }),
+  warnUnusedOverrides: Object.freeze({
+    kind: 'bool-to-structured-field',
+    parent: 'overrides',
+    entriesKey: 'rules',
+    child: 'unused',
+    whenTrue: 'warn',
+    whenFalse: 'ignore',
+  }),
+  dedupePeerDependents: Object.freeze({ kind: 'remove' }),
+  enablePnp: Object.freeze({ kind: 'remove' }),
+  npmPath: Object.freeze({ kind: 'remove' }),
+  projectScopedOptionalPeers: Object.freeze({ kind: 'remove' }),
+  scriptsPrependNodePath: Object.freeze({ kind: 'remove' }),
+  unsafePerm: Object.freeze({ kind: 'remove' }),
+  useBetaCli: Object.freeze({ kind: 'remove' }),
+});
+
 // pnpm skips the JSON-schema directive before it classifies anything.
 const SCHEMA_KEY = '$schema';
 
@@ -5058,6 +5137,12 @@ function getRemovedV13OnlySetting(key) {
   return lookupSettingMap(REMOVED_V13_ONLY_SETTINGS, key);
 }
 
+function getWorkspaceSettingCodemod(key) {
+  const camel = toCamelCase(key);
+  if (!Object.prototype.hasOwnProperty.call(WORKSPACE_SETTING_CODEMODS, camel)) return null;
+  return { key: camel, ...WORKSPACE_SETTING_CODEMODS[camel] };
+}
+
 function isV13ComparatorBranch(branch) {
   const hyphen = /^(.+?)\s+-\s+(.+)$/.exec(branch);
   if (hyphen) return isV13ComparatorToken(hyphen[1]);
@@ -5114,6 +5199,7 @@ module.exports = {
   REFUSED_SETTINGS,
   DEPRECATED_V13_SETTINGS,
   REMOVED_V13_ONLY_SETTINGS,
+  WORKSPACE_SETTING_CODEMODS,
   SCHEMA_KEY,
   NEAR_MISS_DISTANCE,
   toCamelCase,
@@ -5122,6 +5208,7 @@ module.exports = {
   closestKnownSetting,
   getDeprecatedV13Setting,
   getRemovedV13OnlySetting,
+  getWorkspaceSettingCodemod,
   isPnpm13OrHigherSpec,
   isPnpm13Pin,
 };
@@ -5165,6 +5252,180 @@ const DOCS_PITFALLS = 'https://dev.classmethod.jp/en/articles/pnpm-v10-to-v11-mi
  * @param {boolean} input.hasWorkspaceYaml whether pnpm-workspace.yaml exists at the root
  * @returns {{findings: object[], builtinCalls: {file: string, line: number, name: string, segment: string}[]}}
  */
+function checkDockerfileSource({
+  file,
+  source,
+  hasWorkspaceYaml,
+  hasBuildApproval,
+  pnpmPin = null,
+}) {
+  const findings = [];
+  const builtinCalls = [];
+
+  if (source === null) {
+    return { findings: [unreadableFileFinding(file)], builtinCalls };
+  }
+
+  const { instructions } = parseDockerfile(source);
+
+  // ---- DETECTION 1 -------------------------------------------------------
+  for (const instruction of instructions) {
+    if (instruction.keyword !== 'ENV' && instruction.keyword !== 'ARG') continue;
+    for (const { key, line } of extractAssignedKeys(instruction)) {
+      if (isIgnoredNpmConfigKey(key)) {
+        const renamed = toPnpmConfigKey(key);
+        findings.push(
+          makeFinding({
+            severity: 'warn',
+            rule: RULES.DOCKER_NPM_CONFIG_ENV,
+            file,
+            line,
+            key,
+            context: instruction.keyword,
+            message: `WARN: ${file}:${line}: ${key} is silently ignored by pnpm v11 — rename to ${renamed}`,
+            short: `${file}:${line}: ${instruction.keyword} ${key} — silently ignored by pnpm v11 (rename: ${renamed})`,
+            fix: `Rename to ${renamed}`,
+            docs: DOCS_V11,
+          })
+        );
+      }
+    }
+    for (const part of instruction.physicalLines) {
+      const exeHit = matchDiscontinuedExe(part.text);
+      if (exeHit) {
+        findings.push(
+          discontinuedExeFinding({
+            file,
+            line: part.line,
+            context: instruction.keyword,
+            key: '@pnpm/exe',
+            ref: exeHit.ref,
+            spec: exeHit.spec,
+            pnpmPin,
+          })
+        );
+      }
+    }
+  }
+
+  // ---- DETECTION 6 + collect pnpm call sites -----------------------------
+  let installInstruction = null;
+
+  for (const instruction of instructions) {
+    if (instruction.keyword !== 'RUN') continue;
+
+    // Strip the RUN keyword so the parser sees the shell command itself.
+    const shell = instruction.text.replace(/^[A-Za-z]+\s*/, '');
+
+    let searchFrom = 0;
+
+    for (const invocation of findPnpmInvocations(shell)) {
+      const located = locateSegmentLine(instruction, invocation, searchFrom);
+      const line = located.line;
+      searchFrom = located.nextIndex;
+
+      if (isUnsupportedGlobalInstall(invocation)) {
+        findings.push(
+          makeFinding({
+            severity: 'fail',
+            rule: RULES.UNSUPPORTED_GLOBAL_INSTALL,
+            file,
+            line,
+            context: 'RUN',
+            message:
+              `FAIL: ${file}:${line}: \`pnpm install -g\` with no arguments is no longer ` +
+              `supported in pnpm v11 — use \`pnpm add -g <pkg>\``,
+            short: `${file}:${line}: \`pnpm install -g\` unsupported in v11 (use \`pnpm add -g <pkg>\`)`,
+            fix: 'Replace with `pnpm add -g <pkg>`',
+            docs: DOCS_MIGRATION,
+          })
+        );
+      }
+
+      findings.push(
+        ...checkPnpmInvocationFlags(invocation, { file, line, context: 'RUN', pnpmPin })
+      );
+
+      const builtin = shadowedBuiltinCall(invocation);
+      if (builtin) builtinCalls.push({ file, line, name: builtin, segment: invocation.segment });
+
+      if (!installInstruction && isInstall(invocation)) installInstruction = instruction;
+    }
+
+    let exeSearchFrom = 0;
+    for (const exeHit of findDiscontinuedExeInCommand(shell)) {
+      const located = locateSegmentLine(
+        instruction,
+        { segment: exeHit.segment, subcommand: null },
+        exeSearchFrom
+      );
+      exeSearchFrom = located.nextIndex;
+      findings.push(
+        discontinuedExeFinding({
+          file,
+          line: located.line,
+          context: 'RUN',
+          key: '@pnpm/exe',
+          ref: exeHit.ref,
+          spec: exeHit.spec,
+          pnpmPin,
+        })
+      );
+    }
+  }
+
+  // ---- DETECTION 7 -------------------------------------------------------
+  // Only meaningful when the project actually gates dependency build scripts.
+  // Without that config pnpm has nothing to prompt about, and measuring on 15
+  // real repos showed the unconditional form firing on 14 of 14 Dockerfiles —
+  // a rule that hits everyone is a tax, not a signal.
+  if (hasBuildApproval && installInstruction && !setsCiEnv(instructions)) {
+    findings.push(
+      makeFinding({
+        severity: 'warn',
+        rule: RULES.DOCKER_MISSING_CI_ENV,
+        file,
+        line: installInstruction.startLine,
+        key: 'CI',
+        context: 'RUN pnpm install',
+        message:
+          `WARN: ${file}:${installInstruction.startLine}: this project gates dependency build scripts, ` +
+          `but the image never sets \`ENV CI=true\` — pnpm v11 prompts for build-script approval ` +
+          `instead of following your config, which hangs the image build. Add \`ENV CI=true\`.`,
+        short: `${file}:${installInstruction.startLine}: gates build scripts but no \`ENV CI=true\` — v11 may prompt and hang the build`,
+        fix: 'Add `ENV CI=true` before the install',
+        docs: DOCS_PITFALLS,
+      })
+    );
+  }
+
+  // ---- DETECTION 4 -------------------------------------------------------
+  if (!hasWorkspaceYaml || !installInstruction) return { findings, builtinCalls };
+
+  // Only COPY/ADD instructions that run *before* the install can help it.
+  if (copiesWorkspaceYaml(instructions, installInstruction.startLine)) {
+    return { findings, builtinCalls };
+  }
+
+  findings.push(
+    makeFinding({
+      severity: 'fail',
+      rule: RULES.DOCKER_MISSING_WORKSPACE_COPY,
+      file,
+      line: installInstruction.startLine,
+      context: 'RUN pnpm install',
+      message:
+        `FAIL: ${file}: installs pnpm deps but does not COPY pnpm-workspace.yaml ` +
+        `(required by pnpm v11) — add: COPY pnpm-workspace.yaml .`,
+      short: `${file}: missing COPY pnpm-workspace.yaml (pnpm install at line ${installInstruction.startLine})`,
+      fix: 'Add `COPY pnpm-workspace.yaml .` before the pnpm install step',
+      docs: DOCS_PITFALLS,
+    })
+  );
+
+  return { findings, builtinCalls };
+}
+
 function checkDockerfiles({
   rootDir,
   dockerfiles,
@@ -5178,166 +5439,15 @@ function checkDockerfiles({
   for (const abs of dockerfiles) {
     const file = relPath(rootDir, abs);
     const source = readTextFile(abs);
-
-    if (source === null) {
-      findings.push(unreadableFileFinding(file));
-      continue;
-    }
-
-    const { instructions } = parseDockerfile(source);
-
-    // ---- DETECTION 1 -------------------------------------------------------
-    for (const instruction of instructions) {
-      if (instruction.keyword !== 'ENV' && instruction.keyword !== 'ARG') continue;
-      for (const { key, line } of extractAssignedKeys(instruction)) {
-        if (isIgnoredNpmConfigKey(key)) {
-          const renamed = toPnpmConfigKey(key);
-          findings.push(
-            makeFinding({
-              severity: 'warn',
-              rule: RULES.DOCKER_NPM_CONFIG_ENV,
-              file,
-              line,
-              key,
-              context: instruction.keyword,
-              message: `WARN: ${file}:${line}: ${key} is silently ignored by pnpm v11 — rename to ${renamed}`,
-              short: `${file}:${line}: ${instruction.keyword} ${key} — silently ignored by pnpm v11 (rename: ${renamed})`,
-              fix: `Rename to ${renamed}`,
-              docs: DOCS_V11,
-            })
-          );
-        }
-      }
-      for (const part of instruction.physicalLines) {
-        const exeHit = matchDiscontinuedExe(part.text);
-        if (exeHit) {
-          findings.push(
-            discontinuedExeFinding({
-              file,
-              line: part.line,
-              context: instruction.keyword,
-              key: '@pnpm/exe',
-              ref: exeHit.ref,
-              spec: exeHit.spec,
-              pnpmPin,
-            })
-          );
-        }
-      }
-    }
-
-    // ---- DETECTION 6 + collect pnpm call sites -----------------------------
-    let installInstruction = null;
-
-    for (const instruction of instructions) {
-      if (instruction.keyword !== 'RUN') continue;
-
-      // Strip the RUN keyword so the parser sees the shell command itself.
-      const shell = instruction.text.replace(/^[A-Za-z]+\s*/, '');
-
-      let searchFrom = 0;
-
-      for (const invocation of findPnpmInvocations(shell)) {
-        const located = locateSegmentLine(instruction, invocation, searchFrom);
-        const line = located.line;
-        searchFrom = located.nextIndex;
-
-        if (isUnsupportedGlobalInstall(invocation)) {
-          findings.push(
-            makeFinding({
-              severity: 'fail',
-              rule: RULES.UNSUPPORTED_GLOBAL_INSTALL,
-              file,
-              line,
-              context: 'RUN',
-              message:
-                `FAIL: ${file}:${line}: \`pnpm install -g\` with no arguments is no longer ` +
-                `supported in pnpm v11 — use \`pnpm add -g <pkg>\``,
-              short: `${file}:${line}: \`pnpm install -g\` unsupported in v11 (use \`pnpm add -g <pkg>\`)`,
-              fix: 'Replace with `pnpm add -g <pkg>`',
-              docs: DOCS_MIGRATION,
-            })
-          );
-        }
-
-        findings.push(
-          ...checkPnpmInvocationFlags(invocation, { file, line, context: 'RUN', pnpmPin })
-        );
-
-        const builtin = shadowedBuiltinCall(invocation);
-        if (builtin) builtinCalls.push({ file, line, name: builtin, segment: invocation.segment });
-
-        if (!installInstruction && isInstall(invocation)) installInstruction = instruction;
-      }
-
-      let exeSearchFrom = 0;
-      for (const exeHit of findDiscontinuedExeInCommand(shell)) {
-        const located = locateSegmentLine(
-          instruction,
-          { segment: exeHit.segment, subcommand: null },
-          exeSearchFrom
-        );
-        exeSearchFrom = located.nextIndex;
-        findings.push(
-          discontinuedExeFinding({
-            file,
-            line: located.line,
-            context: 'RUN',
-            key: '@pnpm/exe',
-            ref: exeHit.ref,
-            spec: exeHit.spec,
-            pnpmPin,
-          })
-        );
-      }
-    }
-
-    // ---- DETECTION 7 -------------------------------------------------------
-    // Only meaningful when the project actually gates dependency build scripts.
-    // Without that config pnpm has nothing to prompt about, and measuring on 15
-    // real repos showed the unconditional form firing on 14 of 14 Dockerfiles —
-    // a rule that hits everyone is a tax, not a signal.
-    if (hasBuildApproval && installInstruction && !setsCiEnv(instructions)) {
-      findings.push(
-        makeFinding({
-          severity: 'warn',
-          rule: RULES.DOCKER_MISSING_CI_ENV,
-          file,
-          line: installInstruction.startLine,
-          key: 'CI',
-          context: 'RUN pnpm install',
-          message:
-            `WARN: ${file}:${installInstruction.startLine}: this project gates dependency build scripts, ` +
-            `but the image never sets \`ENV CI=true\` — pnpm v11 prompts for build-script approval ` +
-            `instead of following your config, which hangs the image build. Add \`ENV CI=true\`.`,
-          short: `${file}:${installInstruction.startLine}: gates build scripts but no \`ENV CI=true\` — v11 may prompt and hang the build`,
-          fix: 'Add `ENV CI=true` before the install',
-          docs: DOCS_PITFALLS,
-        })
-      );
-    }
-
-    // ---- DETECTION 4 -------------------------------------------------------
-    if (!hasWorkspaceYaml || !installInstruction) continue;
-
-    // Only COPY/ADD instructions that run *before* the install can help it.
-    if (copiesWorkspaceYaml(instructions, installInstruction.startLine)) continue;
-
-    findings.push(
-      makeFinding({
-        severity: 'fail',
-        rule: RULES.DOCKER_MISSING_WORKSPACE_COPY,
-        file,
-        line: installInstruction.startLine,
-        context: 'RUN pnpm install',
-        message:
-          `FAIL: ${file}: installs pnpm deps but does not COPY pnpm-workspace.yaml ` +
-          `(required by pnpm v11) — add: COPY pnpm-workspace.yaml .`,
-        short: `${file}: missing COPY pnpm-workspace.yaml (pnpm install at line ${installInstruction.startLine})`,
-        fix: 'Add `COPY pnpm-workspace.yaml .` before the pnpm install step',
-        docs: DOCS_PITFALLS,
-      })
-    );
+    const checked = checkDockerfileSource({
+      file,
+      source,
+      hasWorkspaceYaml,
+      hasBuildApproval,
+      pnpmPin,
+    });
+    findings.push(...checked.findings);
+    builtinCalls.push(...checked.builtinCalls);
   }
 
   return { findings, builtinCalls };
@@ -5402,7 +5512,7 @@ function copiesWholeContext(instruction) {
   return sources.some((s) => s === '.' || s === './' || s === '*' || s === './*');
 }
 
-module.exports = { checkDockerfiles, copiesWorkspaceYaml, setsCiEnv };
+module.exports = { checkDockerfiles, checkDockerfileSource, copiesWorkspaceYaml, setsCiEnv };
 
 });
 
@@ -5450,6 +5560,166 @@ const DOCS_MIGRATION = 'https://pnpm.io/migration';
  * @param {string[]} [input.actions] local action manifest paths
  * @returns {{findings: object[], builtinCalls: {file: string, line: number|null, name: string, segment: string}[]}}
  */
+function checkWorkflowSource({ file, source, filename = file, isAction = false, pnpmPin = null }) {
+  const findings = [];
+  const builtinCalls = [];
+
+  if (source === null) {
+    return { findings: [unreadableFileFinding(file)], builtinCalls };
+  }
+
+  let doc;
+  try {
+    doc = yaml.load(source, { filename, json: false });
+  } catch (err) {
+    return { findings: [invalidYamlFinding(file, err)], builtinCalls };
+  }
+
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return { findings, builtinCalls };
+  }
+
+  const locations = yamlSource(source);
+
+  if (isAction) {
+    if (doc.runs && doc.runs.using === 'composite') {
+      inspectSteps(doc.runs.steps, 'composite action', ['runs', 'steps']);
+    }
+    return { findings, builtinCalls };
+  }
+
+  collect(doc.env, 'workflow root', ['env']);
+  collect(doc.defaults && doc.defaults.env, 'workflow defaults', ['defaults', 'env']);
+
+  const jobs = doc.jobs;
+  if (jobs && typeof jobs === 'object' && !Array.isArray(jobs)) {
+    for (const jobId of Object.keys(jobs)) {
+      const job = jobs[jobId];
+      if (!job || typeof job !== 'object' || Array.isArray(job)) continue;
+
+      collect(job.env, `job '${jobId}'`, ['jobs', jobId, 'env']);
+
+      inspectSteps(job.steps, `job '${jobId}'`, ['jobs', jobId, 'steps']);
+    }
+  }
+
+  return { findings, builtinCalls };
+
+  function inspectSteps(steps, parent, jsonPath) {
+    if (!Array.isArray(steps)) return;
+    for (let i = 0; i < steps.length; i += 1) {
+      const step = steps[i];
+      if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
+      const context = `step ${describeStep(step, i)} in ${parent}`;
+      collect(step.env, context, [...jsonPath, i, 'env']);
+      collectExeInMapping(step.with, `with in ${context}`, [...jsonPath, i, 'with']);
+      inspectRun(step, context, [...jsonPath, i, 'run']);
+    }
+  }
+
+  /** DETECTION 6 + `pnpm <builtin>` call sites + `@pnpm/exe` inside a step's `run:` script. */
+  function inspectRun(step, context, sourcePath) {
+    if (typeof step.run !== 'string' || step.run.trim() === '') return;
+
+    for (const segment of splitSegments(step.run)) {
+      const invocation = parsePnpmInvocation(segment);
+      const exeHits = findDiscontinuedExeInCommand(segment);
+
+      if (!invocation && exeHits.length === 0) continue;
+      const line = locations.runLine(sourcePath, { segment });
+
+      if (invocation) {
+        if (isUnsupportedGlobalInstall(invocation)) {
+          const where = line == null ? file : `${file}:${line}`;
+          findings.push(
+            makeFinding({
+              severity: 'fail',
+              rule: RULES.UNSUPPORTED_GLOBAL_INSTALL,
+              file,
+              line,
+              context,
+              message:
+                `FAIL: ${file}: \`pnpm install -g\` with no arguments in ${context} is no longer ` +
+                `supported in pnpm v11 — use \`pnpm add -g <pkg>\``,
+              short: `${where}: \`pnpm install -g\` unsupported in v11 (use \`pnpm add -g <pkg>\`)`,
+              fix: 'Replace with `pnpm add -g <pkg>`',
+              docs: DOCS_MIGRATION,
+            })
+          );
+        }
+
+        findings.push(...checkPnpmInvocationFlags(invocation, { file, line, context, pnpmPin }));
+
+        const builtin = shadowedBuiltinCall(invocation);
+        if (builtin) {
+          builtinCalls.push({ file, line, name: builtin, segment, context });
+        }
+      }
+
+      for (const exeHit of exeHits) {
+        findings.push(
+          discontinuedExeFinding({
+            file,
+            line,
+            context,
+            key: '@pnpm/exe',
+            ref: exeHit.ref,
+            spec: exeHit.spec,
+            pnpmPin,
+          })
+        );
+      }
+    }
+  }
+
+  function collectExeInMapping(mapObj, contextForKey, jsonPath) {
+    if (!mapObj || typeof mapObj !== 'object' || Array.isArray(mapObj)) return;
+    for (const [key, val] of Object.entries(mapObj)) {
+      if (typeof val !== 'string') continue;
+      const exeHit = matchDiscontinuedExe(val);
+      if (!exeHit) continue;
+      findings.push(
+        discontinuedExeFinding({
+          file,
+          line: locations.envKeyLine(jsonPath, key),
+          context: typeof contextForKey === 'function' ? contextForKey(key) : contextForKey,
+          key,
+          ref: exeHit.ref,
+          spec: exeHit.spec,
+          pnpmPin,
+        })
+      );
+    }
+  }
+
+  function collect(envObj, context, jsonPath) {
+    if (!envObj || typeof envObj !== 'object' || Array.isArray(envObj)) return;
+    collectExeInMapping(envObj, (key) => `env.${key} in ${context}`, jsonPath);
+    for (const key of Object.keys(envObj)) {
+      if (!isIgnoredNpmConfigKey(key)) continue;
+      const renamed = toPnpmConfigKey(key);
+      const collision = Object.keys(envObj).some((name) => name.toLowerCase() === renamed.toLowerCase());
+      const line = collision ? null : locations.envKeyLine(jsonPath, key);
+      const where = line == null ? file : `${file}:${line}`;
+      findings.push(
+        makeFinding({
+          severity: 'warn',
+          rule: RULES.WORKFLOW_NPM_CONFIG_ENV,
+          file,
+          line,
+          key,
+          context,
+          message: `WARN: ${file}: env.${key} in ${context} is silently ignored by pnpm v11`,
+          short: `${where}: env.${key} in ${context} — silently ignored (rename: ${renamed})`,
+          fix: collision ? `Resolve existing ${renamed} before renaming ${key}` :
+            `Rename to ${renamed} (${formatPath(jsonPath)})`,
+          docs: DOCS_V11,
+        })
+      );
+    }
+  }
+}
+
 function checkWorkflows({ rootDir, workflows, actions = [], pnpmPin = null }) {
   const findings = [];
   const builtinCalls = [];
@@ -5458,159 +5728,15 @@ function checkWorkflows({ rootDir, workflows, actions = [], pnpmPin = null }) {
   for (const abs of [...workflows, ...actions]) {
     const file = relPath(rootDir, abs);
     const source = readTextFile(abs);
-
-    if (source === null) {
-      findings.push(unreadableFileFinding(file));
-      continue;
-    }
-
-    let doc;
-    try {
-      doc = yaml.load(source, { filename: abs, json: false });
-    } catch (err) {
-      findings.push(invalidYamlFinding(file, err));
-      continue;
-    }
-
-    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) continue;
-
-    const locations = yamlSource(source);
-
-    if (actionPaths.has(abs)) {
-      if (doc.runs && doc.runs.using === 'composite') {
-        inspectSteps(doc.runs.steps, 'composite action', ['runs', 'steps']);
-      }
-      continue;
-    }
-
-    collect(doc.env, 'workflow root', ['env']);
-    collect(doc.defaults && doc.defaults.env, 'workflow defaults', ['defaults', 'env']);
-
-    const jobs = doc.jobs;
-    if (jobs && typeof jobs === 'object' && !Array.isArray(jobs)) {
-      for (const jobId of Object.keys(jobs)) {
-        const job = jobs[jobId];
-        if (!job || typeof job !== 'object' || Array.isArray(job)) continue;
-
-        collect(job.env, `job '${jobId}'`, ['jobs', jobId, 'env']);
-
-        inspectSteps(job.steps, `job '${jobId}'`, ['jobs', jobId, 'steps']);
-      }
-    }
-
-    function inspectSteps(steps, parent, jsonPath) {
-      if (!Array.isArray(steps)) return;
-      for (let i = 0; i < steps.length; i += 1) {
-        const step = steps[i];
-        if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
-        const context = `step ${describeStep(step, i)} in ${parent}`;
-        collect(step.env, context, [...jsonPath, i, 'env']);
-        collectExeInMapping(step.with, `with in ${context}`, [...jsonPath, i, 'with']);
-        inspectRun(step, context, [...jsonPath, i, 'run']);
-      }
-    }
-
-    /** DETECTION 6 + `pnpm <builtin>` call sites + `@pnpm/exe` inside a step's `run:` script. */
-    function inspectRun(step, context, sourcePath) {
-      if (typeof step.run !== 'string' || step.run.trim() === '') return;
-
-      for (const segment of splitSegments(step.run)) {
-        const invocation = parsePnpmInvocation(segment);
-        const exeHits = findDiscontinuedExeInCommand(segment);
-
-        if (!invocation && exeHits.length === 0) continue;
-        const line = locations.runLine(sourcePath, { segment });
-
-        if (invocation) {
-          if (isUnsupportedGlobalInstall(invocation)) {
-            const where = line == null ? file : `${file}:${line}`;
-            findings.push(
-              makeFinding({
-                severity: 'fail',
-                rule: RULES.UNSUPPORTED_GLOBAL_INSTALL,
-                file,
-                line,
-                context,
-                message:
-                  `FAIL: ${file}: \`pnpm install -g\` with no arguments in ${context} is no longer ` +
-                  `supported in pnpm v11 — use \`pnpm add -g <pkg>\``,
-                short: `${where}: \`pnpm install -g\` unsupported in v11 (use \`pnpm add -g <pkg>\`)`,
-                fix: 'Replace with `pnpm add -g <pkg>`',
-                docs: DOCS_MIGRATION,
-              })
-            );
-          }
-
-          findings.push(...checkPnpmInvocationFlags(invocation, { file, line, context, pnpmPin }));
-
-          const builtin = shadowedBuiltinCall(invocation);
-          if (builtin) {
-            builtinCalls.push({ file, line, name: builtin, segment, context });
-          }
-        }
-
-        for (const exeHit of exeHits) {
-          findings.push(
-            discontinuedExeFinding({
-              file,
-              line,
-              context,
-              key: '@pnpm/exe',
-              ref: exeHit.ref,
-              spec: exeHit.spec,
-              pnpmPin,
-            })
-          );
-        }
-      }
-    }
-
-    function collectExeInMapping(mapObj, contextForKey, jsonPath) {
-      if (!mapObj || typeof mapObj !== 'object' || Array.isArray(mapObj)) return;
-      for (const [key, val] of Object.entries(mapObj)) {
-        if (typeof val !== 'string') continue;
-        const exeHit = matchDiscontinuedExe(val);
-        if (!exeHit) continue;
-        findings.push(
-          discontinuedExeFinding({
-            file,
-            line: locations.envKeyLine(jsonPath, key),
-            context: typeof contextForKey === 'function' ? contextForKey(key) : contextForKey,
-            key,
-            ref: exeHit.ref,
-            spec: exeHit.spec,
-            pnpmPin,
-          })
-        );
-      }
-    }
-
-    function collect(envObj, context, jsonPath) {
-      if (!envObj || typeof envObj !== 'object' || Array.isArray(envObj)) return;
-      collectExeInMapping(envObj, (key) => `env.${key} in ${context}`, jsonPath);
-      for (const key of Object.keys(envObj)) {
-        if (!isIgnoredNpmConfigKey(key)) continue;
-        const renamed = toPnpmConfigKey(key);
-        const collision = Object.keys(envObj).some((name) => name.toLowerCase() === renamed.toLowerCase());
-        const line = collision ? null : locations.envKeyLine(jsonPath, key);
-        const where = line == null ? file : `${file}:${line}`;
-        findings.push(
-          makeFinding({
-            severity: 'warn',
-            rule: RULES.WORKFLOW_NPM_CONFIG_ENV,
-            file,
-            line,
-            key,
-            context,
-            message: `WARN: ${file}: env.${key} in ${context} is silently ignored by pnpm v11`,
-            short: `${where}: env.${key} in ${context} — silently ignored (rename: ${renamed})`,
-            fix: collision ? `Resolve existing ${renamed} before renaming ${key}` :
-              `Rename to ${renamed} (${formatPath(jsonPath)})`,
-            docs: DOCS_V11,
-          })
-        );
-      }
-    }
+    const checked = checkWorkflowSource({
+      file,
+      source,
+      filename: abs,
+      isAction: actionPaths.has(abs),
+      pnpmPin,
+    });
+    findings.push(...checked.findings);
+    builtinCalls.push(...checked.builtinCalls);
   }
 
   return { findings, builtinCalls };
@@ -5632,7 +5758,7 @@ function describeStep(step, index) {
   return `#${index + 1}`;
 }
 
-module.exports = { checkWorkflows, describeStep };
+module.exports = { checkWorkflows, checkWorkflowSource, describeStep };
 
 });
 
@@ -6250,12 +6376,7 @@ const DOCS_V13 = 'https://github.com/pnpm/pnpm/releases/tag/v13.0.0-alpha.0';
  * @param {{source: string, spec: string|null}|null} input.pnpmPin
  * @returns {{findings: object[]}}
  */
-function checkWorkspaceYaml({ rootDir, workspaceYaml, pnpmPin }) {
-  if (!workspaceYaml) return { findings: [] };
-
-  const file = relPath(rootDir, workspaceYaml);
-  const source = readTextFile(workspaceYaml);
-
+function checkWorkspaceYamlSource({ file, source, pnpmPin = null }) {
   if (source === null) return { findings: [unreadableFileFinding(file)] };
 
   let doc;
@@ -6324,6 +6445,14 @@ function checkWorkspaceYaml({ rootDir, workspaceYaml, pnpmPin }) {
   }
 
   return { findings };
+}
+
+function checkWorkspaceYaml({ rootDir, workspaceYaml, pnpmPin }) {
+  if (!workspaceYaml) return { findings: [] };
+
+  const file = relPath(rootDir, workspaceYaml);
+  const source = readTextFile(workspaceYaml);
+  return checkWorkspaceYamlSource({ file, source, pnpmPin });
 }
 
 function isPlainObject(value) {
@@ -6628,7 +6757,13 @@ function parseYamlMappingKey(trimmed) {
   return trimmed.slice(0, sep.index).trim();
 }
 
-module.exports = { checkWorkspaceYaml };
+module.exports = {
+  checkWorkspaceYaml,
+  checkWorkspaceYamlSource,
+  locateTopLevelYamlKey,
+  locateNestedYamlKey,
+  parseYamlMappingKey,
+};
 
 });
 
@@ -6803,6 +6938,486 @@ module.exports = {
 
 });
 
+__define("verify-live.js", function (module, exports, require) {
+'use strict';
+
+/**
+ * Opt-in live pnpm binary differential config check (`--verify-with <pnpm-version>`).
+ *
+ * Runs a strictly read-only `pnpm config list --json` against the target project root
+ * and diffs the live binary's config errors and warnings against the static scan.
+ * Never installs packages, never mutates project files, and degrades gracefully when
+ * the requested pnpm binary is unavailable.
+ */
+
+const { spawnSync } = require('node:child_process');
+const { RULES, makeFinding } = require('./findings.js');
+const { toCamelCase } = require('./pnpm-settings.js');
+
+const DEFAULT_TIMEOUT_MS = 15000;
+const VERSION_SPEC_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
+const SEMVER_LINE_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/** Static rules whose checks overlap with pnpm's own config/workspace loader. */
+const CONFIG_STATIC_RULES = new Set([
+  RULES.PNPM12_UNKNOWN_WORKSPACE_SETTING,
+  RULES.PNPM13_DEPRECATED_WORKSPACE_SETTING,
+  RULES.PNPM13_LOCKFILE_V9,
+  RULES.PNPM13_OVERRIDE_VERSION_REF,
+  RULES.PNPM13_UNSCOPED_NPMRC_AUTH,
+]);
+
+/**
+ * Validate a `--verify-with` target spec.
+ * Accepts `'local'`, `'system'`, a version/tag spec (e.g. `12.29.0`, `13.0.0-alpha.0`, `12`),
+ * or an explicit binary path containing `/` or `\`.
+ *
+ * @param {string} raw
+ * @returns {{raw: string, kind: 'local'|'path'|'version'}}
+ */
+function parseVerifySpec(raw) {
+  if (typeof raw !== 'string') {
+    throw new Error('Invalid --verify-with value: expected a pnpm version, "local", or binary path.');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\0;|&`$<>]/.test(trimmed)) {
+    throw new Error('Invalid --verify-with value: empty or contains unsupported characters.');
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'local' || lower === 'system') {
+    return { raw: trimmed, kind: 'local' };
+  }
+  if (trimmed.includes('/') || trimmed.includes('\\')) {
+    return { raw: trimmed, kind: 'path' };
+  }
+  if (!VERSION_SPEC_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid --verify-with value '${trimmed}'. Expected a pnpm version (e.g. 12.29.0, 13.0.0-alpha.0), "local", or a binary path.`
+    );
+  }
+  return { raw: trimmed, kind: 'version' };
+}
+
+/** True when `actual` (e.g. `12.29.0`) satisfies a requested version spec (e.g. `12`, `12.29`, `12.29.0`). */
+function versionMatchesSpec(actual, spec) {
+  if (!actual || !spec) return false;
+  const normActual = String(actual).trim().replace(/^v/i, '');
+  const normSpec = String(spec).trim().replace(/^v/i, '');
+  if (normActual === normSpec) return true;
+  if (/^\d+$/.test(normSpec)) return normActual.startsWith(`${normSpec}.`);
+  if (/^\d+\.\d+$/.test(normSpec)) return normActual.startsWith(`${normSpec}.`);
+  return false;
+}
+
+function defaultRunner(command, args, opts = {}) {
+  const isWin = process.platform === 'win32';
+  const hasPathSep = command.includes('/') || command.includes('\\');
+  const needsWinShell = isWin && (!hasPathSep || /\.(?:cmd|bat)$/i.test(command));
+  const res = spawnSync(command, args, {
+    cwd: opts.cwd,
+    encoding: 'utf8',
+    timeout: opts.timeoutMs || DEFAULT_TIMEOUT_MS,
+    windowsHide: true,
+    shell: needsWinShell,
+    env: {
+      ...process.env,
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
+      CI: 'true',
+      NO_COLOR: '1',
+    },
+  });
+  return {
+    status: res.status,
+    stdout: typeof res.stdout === 'string' ? res.stdout : '',
+    stderr: typeof res.stderr === 'string' ? res.stderr : '',
+    error: res.error || null,
+  };
+}
+
+function firstMatchingLine(text, predicate) {
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line && predicate(line)) return line;
+  }
+  return null;
+}
+
+function extractVersion(stdout, stderr) {
+  return firstMatchingLine(`${stdout || ''}\n${stderr || ''}`, (line) => SEMVER_LINE_RE.test(line));
+}
+
+function describeSpawnFailure(res, label) {
+  if (res.error) {
+    if (res.error.code === 'ENOENT') return `${label} not found on PATH`;
+    if (res.error.code === 'ETIMEDOUT') return `${label} timed out`;
+    return `${label} failed (${res.error.message || res.error.code})`;
+  }
+  const detail = firstDiagnosticLine(res.stderr) || firstDiagnosticLine(res.stdout);
+  return detail
+    ? `${label} exited with code ${res.status} (${detail})`
+    : `${label} exited with code ${res.status}`;
+}
+
+function resolvePnpmBinary(parsedSpec, rootDir, runner) {
+  const opts = { cwd: rootDir, timeoutMs: DEFAULT_TIMEOUT_MS };
+
+  if (parsedSpec.kind === 'path') {
+    const probe = runner(parsedSpec.raw, ['--version'], opts);
+    const actualVersion = probe.status === 0 ? extractVersion(probe.stdout, probe.stderr) : null;
+    if (probe.status === 0 && actualVersion) {
+      return { ok: true, command: parsedSpec.raw, prefixArgs: [], actualVersion, binary: parsedSpec.raw };
+    }
+    return {
+      ok: false,
+      reason: probe.status === 0
+        ? `binary '${parsedSpec.raw}' did not output a valid pnpm version`
+        : describeSpawnFailure(probe, `binary '${parsedSpec.raw}'`),
+    };
+  }
+
+  const localProbe = runner('pnpm', ['--version'], opts);
+  const localVersion = localProbe.status === 0 ? extractVersion(localProbe.stdout, localProbe.stderr) : null;
+
+  if (parsedSpec.kind === 'local') {
+    if (localProbe.status === 0 && localVersion) {
+      return { ok: true, command: 'pnpm', prefixArgs: [], actualVersion: localVersion, binary: 'pnpm' };
+    }
+    return { ok: false, reason: describeSpawnFailure(localProbe, 'pnpm') };
+  }
+
+  if (localProbe.status === 0 && localVersion && versionMatchesSpec(localVersion, parsedSpec.raw)) {
+    return { ok: true, command: 'pnpm', prefixArgs: [], actualVersion: localVersion, binary: 'pnpm' };
+  }
+
+  const corepackTarget = `pnpm@${parsedSpec.raw}`;
+  const corepackProbe = runner('corepack', [corepackTarget, '--version'], opts);
+  const corepackVersion =
+    corepackProbe.status === 0 ? extractVersion(corepackProbe.stdout, corepackProbe.stderr) : null;
+  if (corepackProbe.status === 0 && corepackVersion) {
+    return {
+      ok: true,
+      command: 'corepack',
+      prefixArgs: [corepackTarget],
+      actualVersion: corepackVersion,
+      binary: `corepack ${corepackTarget}`,
+    };
+  }
+
+  const localNote = localVersion
+    ? `local pnpm is ${localVersion} (requested ${parsedSpec.raw})`
+    : describeSpawnFailure(localProbe, 'local pnpm');
+  const corepackNote = describeSpawnFailure(corepackProbe, `corepack ${corepackTarget}`);
+  return {
+    ok: false,
+    reason: `${localNote}; ${corepackNote}`,
+  };
+}
+
+function stripAnsi(text) {
+  return String(text || '').replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g'), '');
+}
+
+function firstDiagnosticLine(text) {
+  return firstMatchingLine(stripAnsi(text), () => true) || '';
+}
+
+function extractSettingKeysFromMessage(message) {
+  const keys = new Set();
+  const listMatch =
+    /(?:unknown|unrecognized|deprecated)\s+(?:workspace\s+)?settings?\s*:\s*([^\n.]+)/i.exec(message);
+  if (listMatch) {
+    for (const part of listMatch[1].split(',')) {
+      const cleaned = part.trim().replace(/^['"`]|['"`]$/g, '');
+      if (cleaned && /^[A-Za-z0-9_.-]+$/.test(cleaned)) keys.add(cleaned);
+    }
+  }
+  const quoted = /['"`]([A-Za-z_][A-Za-z0-9_.-]*)['"`]/g;
+  let m;
+  while ((m = quoted.exec(message)) !== null) {
+    if (!m[1].startsWith('ERR_PNPM_')) keys.add(m[1]);
+  }
+  return [...keys];
+}
+
+function parseJsonTail(stdout) {
+  const cleaned = stripAnsi(stdout).trim();
+  if (!cleaned) return null;
+  const idx = cleaned.indexOf('{');
+  if (idx === -1) return null;
+  try {
+    const parsed = JSON.parse(cleaned.slice(idx));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse stdout/stderr and exit code from `pnpm config list --json`.
+ *
+ * @param {string} stdout
+ * @param {string} stderr
+ * @param {number|null} exitCode
+ */
+function parseLivePnpmOutput(stdout, stderr, exitCode) {
+  const config = parseJsonTail(stdout);
+  const effectiveConfigKeys = config ? Object.keys(config).sort() : [];
+  const errors = [];
+  const warnings = [];
+  const seenErrors = new Set();
+  const seenWarnings = new Set();
+
+  const lines = `${stripAnsi(stderr)}\n${stripAnsi(stdout)}`.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith('{') || line.startsWith('}') || /^"[^"]+"\s*:/.test(line)) {
+      continue;
+    }
+
+    const codeMatch = /\b(ERR_PNPM_[A-Z0-9_]+)\b/.exec(line);
+    if (codeMatch) {
+      const code = codeMatch[1];
+      const nextLine = lines[i + 1] ? lines[i + 1].trim() : '';
+      const message =
+        nextLine && !/^(?:ERR_PNPM_|WARN\b|ERROR\b)/.test(nextLine) && !line.includes(':')
+          ? `${line}: ${nextLine}`
+          : line;
+      const dedupeKey = `${code}|${message}`;
+      if (!seenErrors.has(dedupeKey)) {
+        seenErrors.add(dedupeKey);
+        errors.push({
+          severity: 'fail',
+          code,
+          keys: extractSettingKeysFromMessage(message),
+          message,
+        });
+      }
+      continue;
+    }
+
+    if (/^(?:WARN\b| WARN )/i.test(line) && /(?:setting|deprecated|unrecognized|unknown|unscoped|lockfile|override|npmrc|auth)/i.test(line)) {
+      if (!seenWarnings.has(line)) {
+        seenWarnings.add(line);
+        warnings.push({
+          severity: 'warn',
+          code: 'PNPM_WARN',
+          keys: extractSettingKeysFromMessage(line),
+          message: line.replace(/^(?: )?WARN(?: )?\s*/i, '').trim(),
+        });
+      }
+    }
+  }
+
+  if (exitCode !== 0 && errors.length === 0) {
+    const fallback = firstDiagnosticLine(stderr) || firstDiagnosticLine(stdout) || `pnpm exited with code ${exitCode}`;
+    errors.push({
+      severity: 'fail',
+      code: 'PNPM_CONFIG_ERROR',
+      keys: extractSettingKeysFromMessage(fallback),
+      message: fallback,
+    });
+  }
+
+  return { errors, warnings, effectiveConfigKeys };
+}
+
+function diagnosticMatchesStatic(diag, finding) {
+  const code = diag.code || '';
+  const msg = (diag.message || '').toLowerCase();
+  const diagCamelKeys = new Set((diag.keys || []).map((k) => toCamelCase(k)));
+  const findingKey = finding.key ? String(finding.key) : '';
+  const findingCamel = findingKey ? toCamelCase(findingKey) : '';
+
+  if (code === 'ERR_PNPM_UNSCOPED_AUTH') {
+    return finding.rule === RULES.PNPM13_UNSCOPED_NPMRC_AUTH;
+  }
+  if (code === 'ERR_PNPM_OVERRIDE_VERSION_REFERENCE') {
+    return finding.rule === RULES.PNPM13_OVERRIDE_VERSION_REF;
+  }
+  if (code === 'ERR_PNPM_UNRECOGNIZED_WORKSPACE_SETTINGS') {
+    if (
+      finding.rule !== RULES.PNPM12_UNKNOWN_WORKSPACE_SETTING &&
+      finding.rule !== RULES.PNPM13_DEPRECATED_WORKSPACE_SETTING
+    ) {
+      return false;
+    }
+    return diagCamelKeys.size === 0 || diagCamelKeys.has(findingCamel);
+  }
+  if (msg.includes('lockfile') && msg.includes('v9')) {
+    return finding.rule === RULES.PNPM13_LOCKFILE_V9;
+  }
+  if (findingKey && (diagCamelKeys.has(findingCamel) || msg.includes(findingKey.toLowerCase()))) {
+    return CONFIG_STATIC_RULES.has(finding.rule);
+  }
+  return false;
+}
+
+function diffStaticAndLive(staticFindings, live) {
+  const configStatic = staticFindings.filter((f) => CONFIG_STATIC_RULES.has(f.rule));
+  const matchedStaticIdx = new Set();
+  const confirmed = [];
+  const liveOnly = [];
+
+  for (const diag of [...live.errors, ...live.warnings]) {
+    let matched = false;
+    for (let i = 0; i < configStatic.length; i += 1) {
+      if (!diagnosticMatchesStatic(diag, configStatic[i])) continue;
+      matched = true;
+      if (!matchedStaticIdx.has(i)) {
+        matchedStaticIdx.add(i);
+        confirmed.push({
+          rule: configStatic[i].rule,
+          key: configStatic[i].key,
+          file: configStatic[i].file,
+          liveCode: diag.code,
+          message: diag.message,
+        });
+      }
+    }
+    if (!matched) {
+      liveOnly.push(diag);
+    }
+  }
+
+  const staticOnly = configStatic
+    .filter((_, i) => !matchedStaticIdx.has(i))
+    .map((f) => ({
+      rule: f.rule,
+      key: f.key,
+      file: f.file,
+      severity: f.severity,
+      short: f.short,
+    }));
+
+  return { confirmed, liveOnly, staticOnly };
+}
+
+/**
+ * Run opt-in live binary differential config verification against `rootDir`.
+ *
+ * @param {Object} input
+ * @param {string} input.rootDir
+ * @param {string} input.spec value from `--verify-with`
+ * @param {object[]} [input.staticFindings=[]]
+ * @param {Function} [input.runner] optional process runner override for tests
+ */
+function verifyWithLivePnpm({ rootDir, spec, staticFindings = [], runner = defaultRunner }) {
+  const parsedSpec = parseVerifySpec(spec);
+  const resolved = resolvePnpmBinary(parsedSpec, rootDir, runner);
+
+  if (!resolved.ok) {
+    const reason = resolved.reason;
+    return {
+      requested: parsedSpec.raw,
+      status: 'unavailable',
+      available: false,
+      binary: null,
+      actualVersion: null,
+      exitCode: null,
+      reason,
+      confirmed: [],
+      liveOnly: [],
+      staticOnly: [],
+      effectiveConfigKeys: [],
+      findings: [
+        makeFinding({
+          severity: 'warn',
+          rule: RULES.LIVE_VERIFY_DIFF,
+          file: '.',
+          context: `verify-with ${parsedSpec.raw}`,
+          message: `WARN: --verify-with ${parsedSpec.raw}: live pnpm binary unavailable (${reason}). Static scan results still apply.`,
+          short: `verify-with ${parsedSpec.raw}: live pnpm binary unavailable (${reason})`,
+          fix: `Install or activate pnpm ${parsedSpec.raw} locally, or pass a direct binary path to --verify-with`,
+        }),
+      ],
+    };
+  }
+
+  const probe = runner(
+    resolved.command,
+    [...resolved.prefixArgs, 'config', 'list', '--json'],
+    { cwd: rootDir, timeoutMs: DEFAULT_TIMEOUT_MS }
+  );
+
+  if (probe.error) {
+    const reason = describeSpawnFailure(probe, resolved.binary);
+    return {
+      requested: parsedSpec.raw,
+      status: 'unavailable',
+      available: false,
+      binary: resolved.binary,
+      actualVersion: resolved.actualVersion,
+      exitCode: null,
+      reason,
+      confirmed: [],
+      liveOnly: [],
+      staticOnly: [],
+      effectiveConfigKeys: [],
+      findings: [
+        makeFinding({
+          severity: 'warn',
+          rule: RULES.LIVE_VERIFY_DIFF,
+          file: '.',
+          context: `verify-with ${resolved.actualVersion}`,
+          message: `WARN: --verify-with ${parsedSpec.raw}: live config probe failed to execute (${reason}).`,
+          short: `verify-with ${parsedSpec.raw}: live config probe failed (${reason})`,
+        }),
+      ],
+    };
+  }
+
+  const parsed = parseLivePnpmOutput(probe.stdout, probe.stderr, probe.status);
+  const diff = diffStaticAndLive(staticFindings, parsed);
+  const hasLiveError = diff.liveOnly.some((d) => d.severity === 'fail');
+  const status = hasLiveError
+    ? 'error'
+    : diff.liveOnly.length > 0 || diff.staticOnly.length > 0
+      ? 'diff'
+      : 'matched';
+
+  const findings = diff.liveOnly.map((diag) => {
+    const sev = diag.severity === 'fail' ? 'fail' : 'warn';
+    const tag = sev.toUpperCase();
+    return makeFinding({
+      severity: sev,
+      rule: RULES.LIVE_VERIFY_DIFF,
+      file: 'pnpm-workspace.yaml',
+      key: diag.keys[0] || diag.code,
+      context: `pnpm@${resolved.actualVersion} config list`,
+      message: `${tag}: live pnpm@${resolved.actualVersion} reported ${diag.code} not predicted by static scan: ${diag.message}`,
+      short: `pnpm@${resolved.actualVersion} live check (${diag.code}): ${diag.message}`,
+      fix: 'Inspect workspace config against the live pnpm binary output',
+    });
+  });
+
+  return {
+    requested: parsedSpec.raw,
+    status,
+    available: true,
+    binary: resolved.binary,
+    actualVersion: resolved.actualVersion,
+    exitCode: probe.status,
+    reason: null,
+    confirmed: diff.confirmed,
+    liveOnly: diff.liveOnly,
+    staticOnly: diff.staticOnly,
+    effectiveConfigKeys: parsed.effectiveConfigKeys,
+    findings,
+  };
+}
+
+module.exports = {
+  verifyWithLivePnpm,
+  parseVerifySpec,
+  versionMatchesSpec,
+  parseLivePnpmOutput,
+  diffStaticAndLive,
+  CONFIG_STATIC_RULES,
+};
+
+});
+
 __define("sarif.js", function (module, exports, require) {
 'use strict';
 
@@ -6921,6 +7536,11 @@ const RULE_METADATA = Object.freeze({
     shortDescription: 'Unscoped auth setting in .npmrc or auth.ini fails in pnpm 13 (ERR_PNPM_UNSCOPED_AUTH)',
     defaultLevel: 'warning',
     helpUri: DOCS_V13,
+  }),
+  'live-verify-diff': Object.freeze({
+    shortDescription: 'Differential result from --verify-with live pnpm binary config probe',
+    defaultLevel: 'warning',
+    helpUri: INFORMATION_URI,
   }),
 });
 
@@ -7090,11 +7710,13 @@ function formatText(result, opts = {}) {
   if (result.fail.length === 0 && result.warn.length === 0) {
     out.push(paint('=== OK ===', 'green', color));
     out.push(`  ${result.summary}`);
+    appendLiveVerifySection(out, result.verification, color);
     return out.join('\n');
   }
 
   out.push('');
   out.push(paint(result.summary, 'bold', color));
+  appendLiveVerifySection(out, result.verification, color);
   if (result.mode === 'warn' && result.fail.length > 0) {
     out.push(paint('  (mode=warn — exiting 0 despite FAIL findings)', 'dim', color));
   }
@@ -7107,6 +7729,24 @@ function formatText(result, opts = {}) {
   );
 
   return out.join('\n');
+}
+
+function appendLiveVerifySection(out, verification, color) {
+  if (!verification) return;
+  out.push('');
+  out.push(paint('=== LIVE VERIFY ===', 'bold', color));
+  if (!verification.available) {
+    out.push(`  verify-with ${verification.requested}: unavailable (${verification.reason})`);
+    return;
+  }
+  out.push(
+    `  verify-with ${verification.requested} (${verification.binary}, pnpm ${verification.actualVersion}): ` +
+      `${verification.status} (${verification.confirmed.length} confirmed, ` +
+      `${verification.liveOnly.length} live-only, ${verification.staticOnly.length} static-only)`
+  );
+  for (const item of verification.staticOnly) {
+    out.push(`  static-only: ${item.short}`);
+  }
 }
 
 /**
@@ -7131,6 +7771,7 @@ function formatJson(result) {
       summary: result.summary,
       fail: result.fail,
       warn: result.warn,
+      ...(result.verification ? { verification: result.verification } : {}),
       exitCode: result.exitCode,
     },
     null,
@@ -7206,144 +7847,634 @@ __define("fix.js", function (module, exports, require) {
 'use strict';
 
 /**
- * Autofix — the half of the migration the official codemod explicitly declines.
+ * Verified multi-hop span-preserving codemods for pnpm v10->v11->v12->v13.
  *
- * pnpm's migration guide: "`npm_config_*` environment variables are no longer read.
- * Rename them to `pnpm_config_*` wherever they are set (CI configs, shell profiles,
- * Docker images)." The `pnpm-v10-to-v11` codemod's own limitations say it will NOT
- * do that renaming. This does — in Dockerfiles and workflow YAML — plus inserts the
- * missing `COPY pnpm-workspace.yaml`.
+ * Covers Dockerfiles, GitHub Actions workflows/composite actions, and
+ * pnpm-workspace.yaml while preserving surrounding formatting, comments,
+ * quoting, indentation, and key ordering.
  *
- * Deliberately conservative:
- *   - only ever rewrites the key token itself, never the value, quoting or layout;
- *   - never touches `npm_config_//…` URL-scoped auth (pnpm 11.6+ still reads it);
- *   - operates on the exact line a finding points at, so it cannot drift;
- *   - re-scans afterwards and reports anything it could not fix.
+ * Closed-loop verification guardrail:
+ *   Every candidate rewrite (including --fix-dry-run) is re-scanned in memory
+ *   through the real checkers before it is accepted or written. If the rewrite
+ *   fails to parse, fails to clear the targeted finding, or introduces any new
+ *   unresolvable finding, it is rejected and reported cleanly in `skipped`.
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
+const yaml = require('js-yaml');
 
 const { RULES } = require('./findings.js');
 const { toPnpmConfigKey } = require('./npm-config.js');
+const { isDockerfileName, isYamlName } = require('./walk.js');
+const { isUninstallSegment } = require('./pnpm-commands.js');
+const { checkDockerfileSource } = require('./check-dockerfiles.js');
+const { checkWorkflowSource } = require('./check-workflows.js');
+const { checkWorkspaceYamlSource, parseYamlMappingKey } = require('./check-workspace-yaml.js');
+const {
+  NEAR_MISS_DISTANCE,
+  toCamelCase,
+  closestKnownSetting,
+  getWorkspaceSettingCodemod,
+} = require('./pnpm-settings.js');
 
-/** Rules this module knows how to repair automatically. */
+/** Rules that have span-preserving codemods on supported file surfaces. */
 const FIXABLE_RULES = [
   RULES.DOCKER_NPM_CONFIG_ENV,
   RULES.WORKFLOW_NPM_CONFIG_ENV,
   RULES.DOCKER_MISSING_WORKSPACE_COPY,
+  RULES.PNPM12_FROZEN_LOCKFILE_VALUE,
+  RULES.PNPM12_UNKNOWN_WORKSPACE_SETTING,
+  RULES.PNPM13_DEPRECATED_WORKSPACE_SETTING,
+  RULES.PNPM13_LOCKFILE_V9,
+  RULES.PNPM13_DISCONTINUED_EXE,
+  RULES.PNPM13_REMOVED_ENV_COMMAND,
 ];
+
+const MAX_HOPS_PER_FINDING = 4;
 
 /**
  * @param {object} result a value returned by `scan()`
- * @param {{rootDir: string, dryRun?: boolean}} opts
- * @returns {{changed: {file: string, edits: {line: number, before: string, after: string, rule: string}[]}[],
- *            unfixable: object[], skipped: object[]}}
+ * @param {{rootDir: string, dryRun?: boolean, verify?: Function}} opts
+ * @returns {{changed: {file: string, edits: {line: number, before: string, after: string, rule: string, inserted?: boolean, removed?: boolean}[]}[],
+ *            unfixable: object[], skipped: {finding: object, reason: string, verificationFailed?: boolean}[]}}
  */
 function applyFixes(result, opts) {
   const rootDir = opts.rootDir;
   const dryRun = Boolean(opts.dryRun);
+  const verifyOverride = typeof opts.verify === 'function' ? opts.verify : null;
+
+  const context = {
+    hasWorkspaceYaml: Boolean(result.hasWorkspaceYaml),
+    hasBuildApproval: Boolean(result.hasBuildApproval),
+    pnpmPin: result.pnpmPin || null,
+  };
 
   const all = [...result.fail, ...result.warn];
-  const fixable = all.filter((f) => FIXABLE_RULES.includes(f.rule) && f.line);
-  const unfixable = all.filter((f) => !FIXABLE_RULES.includes(f.rule));
-  const skipped = all
-    .filter((f) => FIXABLE_RULES.includes(f.rule) && !f.line)
-    .map((finding) => ({ finding, reason: 'no unambiguous source line for automatic fixing' }));
+  const fixable = [];
+  const unfixable = [];
+  const skipped = [];
 
-  /** @type {Map<string, object[]>} */
+  for (const finding of all) {
+    const fileKind = classifyFileKind(finding.file);
+    if (!hasDeterministicCodemod(finding, fileKind)) {
+      unfixable.push(finding);
+      continue;
+    }
+    if (!finding.line) {
+      skipped.push({ finding, reason: 'no unambiguous source line for automatic fixing' });
+      continue;
+    }
+    fixable.push({ finding, fileKind });
+  }
+
+  /** @type {Map<string, {fileKind: string, findings: object[]}>} */
   const byFile = new Map();
-  for (const finding of fixable) {
-    if (!byFile.has(finding.file)) byFile.set(finding.file, []);
-    byFile.get(finding.file).push(finding);
+  for (const item of fixable) {
+    if (!byFile.has(item.finding.file)) {
+      byFile.set(item.finding.file, { fileKind: item.fileKind, findings: [] });
+    }
+    byFile.get(item.finding.file).findings.push(item.finding);
   }
 
   const changed = [];
 
-  for (const [file, findings] of byFile) {
+  for (const [file, group] of byFile) {
     const abs = path.join(rootDir, file.split('/').join(path.sep));
 
     let original;
     try {
       original = fs.readFileSync(abs, 'utf8');
     } catch (err) {
-      for (const f of findings) skipped.push({ finding: f, reason: describe(err) });
+      for (const f of group.findings) skipped.push({ finding: f, reason: describe(err) });
       continue;
     }
 
-    const newline = original.includes('\r\n') ? '\r\n' : '\n';
-    const lines = original.split(/\r?\n/);
-    const edits = [];
+    const processed = processFileFixes({
+      file,
+      fileKind: group.fileKind,
+      original,
+      findings: group.findings,
+      context,
+      verifyOverride,
+    });
 
-    // Renames first — they are line-local and do not shift line numbers.
-    for (const finding of findings) {
-      if (
-        finding.rule !== RULES.DOCKER_NPM_CONFIG_ENV &&
-        finding.rule !== RULES.WORKFLOW_NPM_CONFIG_ENV
-      ) {
-        continue;
+    skipped.push(...processed.skipped);
+    if (processed.edits.length === 0 || processed.finalText === original) continue;
+
+    // Final whole-file closed-loop verification before accepting or writing.
+    const wholeCheck = verifyWholeFile({
+      file,
+      fileKind: group.fileKind,
+      original,
+      finalText: processed.finalText,
+      context,
+      verifyOverride,
+    });
+    if (!wholeCheck.ok) {
+      for (const f of processed.appliedFindings) {
+        skipped.push({
+          finding: f,
+          reason: `verification failed: ${wholeCheck.reason}`,
+          verificationFailed: true,
+        });
       }
-      const index = finding.line - 1;
-      const before = lines[index];
-      if (before === undefined) {
-        skipped.push({ finding, reason: 'line no longer exists' });
-        continue;
-      }
-      const after = renameKeyOnLine(before, finding.key);
-      if (after === null) {
-        skipped.push({ finding, reason: `could not locate '${finding.key}' on that line` });
-        continue;
-      }
-      lines[index] = after;
-      edits.push({ line: finding.line, before, after, rule: finding.rule });
+      continue;
     }
 
-    // Then insertions, applied bottom-up so earlier line numbers stay valid.
-    const insertions = findings
-      .filter((f) => f.rule === RULES.DOCKER_MISSING_WORKSPACE_COPY)
-      .sort((a, b) => b.line - a.line);
-
-    for (const finding of insertions) {
-      const index = finding.line - 1;
-      const anchor = lines[index];
-      if (anchor === undefined) {
-        skipped.push({ finding, reason: 'line no longer exists' });
-        continue;
-      }
-      const indent = /^\s*/.exec(anchor)[0];
-      const inserted = `${indent}COPY pnpm-workspace.yaml .`;
-      lines.splice(index, 0, inserted);
-      edits.push({
-        line: finding.line,
-        before: '(nothing)',
-        after: inserted,
-        rule: finding.rule,
-        inserted: true,
-      });
-    }
-
-    if (edits.length === 0) continue;
-
-    const updated = lines.join(newline);
     if (!dryRun) {
       try {
-        fs.writeFileSync(abs, updated, 'utf8');
+        fs.writeFileSync(abs, processed.finalText, 'utf8');
       } catch (err) {
-        for (const f of findings) skipped.push({ finding: f, reason: describe(err) });
+        for (const f of processed.appliedFindings) skipped.push({ finding: f, reason: describe(err) });
         continue;
       }
     }
-    edits.sort((a, b) => a.line - b.line);
-    changed.push({ file, edits });
+
+    processed.edits.sort((a, b) => a.line - b.line);
+    changed.push({ file, edits: processed.edits });
   }
 
   changed.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
   return { changed, unfixable, skipped };
 }
 
+function classifyFileKind(file) {
+  if (typeof file !== 'string' || !file) return null;
+  const normalized = file.replace(/\\/g, '/');
+  const base = path.posix.basename(normalized);
+  if (base === 'pnpm-workspace.yaml' || base === 'pnpm-workspace.yml') return 'workspace';
+  if (isDockerfileName(base)) return 'dockerfile';
+  if (base === 'action.yml' || base === 'action.yaml') return 'action';
+  if (isYamlName(base) && normalized.includes('.github/workflows/')) return 'workflow';
+  return null;
+}
+
+function hasDeterministicCodemod(finding, fileKind) {
+  if (!fileKind || !FIXABLE_RULES.includes(finding.rule)) return false;
+
+  if (fileKind === 'workspace') {
+    if (finding.rule === RULES.PNPM13_LOCKFILE_V9) return true;
+    if (finding.rule === RULES.PNPM12_UNKNOWN_WORKSPACE_SETTING) {
+      const suggestion = finding.key ? closestKnownSetting(finding.key) : null;
+      return Boolean(suggestion && suggestion.distance <= NEAR_MISS_DISTANCE);
+    }
+    if (finding.rule === RULES.PNPM13_DEPRECATED_WORKSPACE_SETTING) {
+      return Boolean(finding.key && getWorkspaceSettingCodemod(finding.key));
+    }
+    return false;
+  }
+
+  if (fileKind === 'dockerfile') {
+    return [
+      RULES.DOCKER_NPM_CONFIG_ENV,
+      RULES.DOCKER_MISSING_WORKSPACE_COPY,
+      RULES.PNPM12_FROZEN_LOCKFILE_VALUE,
+      RULES.PNPM13_DISCONTINUED_EXE,
+      RULES.PNPM13_REMOVED_ENV_COMMAND,
+    ].includes(finding.rule);
+  }
+
+  // workflow or composite action
+  return [
+    RULES.WORKFLOW_NPM_CONFIG_ENV,
+    RULES.PNPM12_FROZEN_LOCKFILE_VALUE,
+    RULES.PNPM13_DISCONTINUED_EXE,
+    RULES.PNPM13_REMOVED_ENV_COMMAND,
+  ].includes(finding.rule);
+}
+
+/** Order findings so line-local rewrites run before insertions and structural migrations run cleanly. */
+function orderFindingsForFile(findings) {
+  const priority = (f) => {
+    if (f.rule === RULES.PNPM13_LOCKFILE_V9) return 1;
+    if (f.rule === RULES.PNPM12_UNKNOWN_WORKSPACE_SETTING) return 2;
+    if (f.rule === RULES.PNPM13_DEPRECATED_WORKSPACE_SETTING) {
+      const cm = f.key ? getWorkspaceSettingCodemod(f.key) : null;
+      if (cm && cm.kind === 'rename-mapping') return 3;
+      return 4;
+    }
+    if (f.rule === RULES.DOCKER_MISSING_WORKSPACE_COPY) return 9;
+    return 5;
+  };
+  return findings.slice().sort((a, b) => {
+    const pa = priority(a);
+    const pb = priority(b);
+    if (pa !== pb) return pa - pb;
+    return (a.line || 0) - (b.line || 0);
+  });
+}
+
+function processFileFixes({ file, fileKind, original, findings, context, verifyOverride }) {
+  const newline = original.includes('\r\n') ? '\r\n' : '\n';
+  let currentText = original;
+  let currentScan = rescanFileText({ file, fileKind, source: currentText, context });
+  const edits = [];
+  const skipped = [];
+  const appliedFindings = [];
+
+  for (const originalFinding of orderFindingsForFile(findings)) {
+    const activeFinding = matchActiveFinding(currentScan, originalFinding);
+    if (!activeFinding) continue;
+
+    const stepResult = applyMultiHopForFinding({
+      file,
+      fileKind,
+      text: currentText,
+      newline,
+      beforeFindings: currentScan,
+      targetFinding: activeFinding,
+      context,
+      verifyOverride,
+    });
+
+    if (!stepResult.ok) {
+      skipped.push({
+        finding: originalFinding,
+        reason: stepResult.reason,
+        ...(stepResult.verificationFailed ? { verificationFailed: true } : {}),
+      });
+      continue;
+    }
+
+    currentText = stepResult.text;
+    currentScan = stepResult.afterFindings;
+    edits.push(...stepResult.edits);
+    appliedFindings.push(originalFinding);
+  }
+
+  return { finalText: currentText, edits, skipped, appliedFindings };
+}
+
+function matchActiveFinding(currentFindings, originalFinding) {
+  const exact = currentFindings.find(
+    (f) =>
+      f.rule === originalFinding.rule &&
+      (f.key || '') === (originalFinding.key || '') &&
+      f.line === originalFinding.line
+  );
+  if (exact) return exact;
+  return (
+    currentFindings.find(
+      (f) => f.rule === originalFinding.rule && (f.key || '') === (originalFinding.key || '')
+    ) || null
+  );
+}
+
+/**
+ * Apply a codemod for one finding and follow up to MAX_HOPS_PER_FINDING chained hops
+ * when fixing an earlier hop exposes a deterministically fixable later hop
+ * (for example, a v12 typo of a v13 deprecated workspace setting).
+ * Rejects and rolls back completely if verification does not pass cleanly.
+ */
+function applyMultiHopForFinding({
+  file,
+  fileKind,
+  text,
+  newline,
+  beforeFindings,
+  targetFinding,
+  context,
+  verifyOverride,
+}) {
+  let candidateText = text;
+  let nextTarget = targetFinding;
+  const hopEdits = [];
+
+  for (let hop = 0; hop < MAX_HOPS_PER_FINDING; hop += 1) {
+    const attempt = applySingleCodemod({
+      text: candidateText,
+      newline,
+      fileKind,
+      finding: nextTarget,
+    });
+    if (!attempt.ok) {
+      return {
+        ok: false,
+        reason: attempt.reason,
+        verificationFailed: hop > 0,
+      };
+    }
+
+    hopEdits.push(attempt.edit);
+    candidateText = attempt.text;
+
+    const check = verifyCandidate({
+      file,
+      fileKind,
+      beforeText: text,
+      afterText: candidateText,
+      beforeFindings,
+      targetFinding,
+      context,
+      verifyOverride,
+    });
+
+    if (check.ok) {
+      return { ok: true, text: candidateText, edits: hopEdits, afterFindings: check.afterFindings };
+    }
+
+    if (check.fatal || !check.newFindings || check.newFindings.length === 0) {
+      return {
+        ok: false,
+        reason: `verification failed: ${check.reason}`,
+        verificationFailed: true,
+      };
+    }
+
+    // Only continue chaining if a newly introduced finding is itself deterministically fixable.
+    const followUp = check.newFindings.find((nf) => hasDeterministicCodemod(nf, fileKind) && nf.line);
+    if (!followUp || hop === MAX_HOPS_PER_FINDING - 1) {
+      return {
+        ok: false,
+        reason: `verification failed: ${check.reason}`,
+        verificationFailed: true,
+      };
+    }
+
+    nextTarget = followUp;
+  }
+
+  return {
+    ok: false,
+    reason: 'verification failed: exceeded maximum codemod hops',
+    verificationFailed: true,
+  };
+}
+
+function applySingleCodemod({ text, newline, fileKind, finding }) {
+  if (fileKind === 'workspace') {
+    return applyWorkspaceCodemod(text, newline, finding);
+  }
+  return applyLineOrInsertCodemod(text, newline, finding);
+}
+
+function applyLineOrInsertCodemod(text, newline, finding) {
+  const lines = text.split(/\r?\n/);
+  const index = finding.line - 1;
+  const before = lines[index];
+  if (before === undefined) {
+    return { ok: false, reason: 'line no longer exists' };
+  }
+
+  if (finding.rule === RULES.DOCKER_MISSING_WORKSPACE_COPY) {
+    const indent = /^\s*/.exec(before)[0];
+    const inserted = `${indent}COPY pnpm-workspace.yaml .`;
+    lines.splice(index, 0, inserted);
+    return {
+      ok: true,
+      text: lines.join(newline),
+      edit: {
+        line: finding.line,
+        before: '(nothing)',
+        after: inserted,
+        rule: finding.rule,
+        inserted: true,
+      },
+    };
+  }
+
+  let after = null;
+  let missReason = `could not rewrite '${finding.key || finding.rule}' on that line`;
+
+  if (
+    finding.rule === RULES.DOCKER_NPM_CONFIG_ENV ||
+    finding.rule === RULES.WORKFLOW_NPM_CONFIG_ENV
+  ) {
+    after = renameKeyOnLine(before, finding.key);
+    missReason = `could not locate '${finding.key}' on that line`;
+  } else if (finding.rule === RULES.PNPM12_FROZEN_LOCKFILE_VALUE) {
+    after = rewriteFrozenLockfileFlagOnLine(before);
+    missReason = 'could not safely rewrite --frozen-lockfile value on that line';
+  } else if (finding.rule === RULES.PNPM13_DISCONTINUED_EXE) {
+    after = rewriteDiscontinuedExeOnLine(before);
+    missReason = 'could not safely rewrite @pnpm/exe reference on that line';
+  } else if (finding.rule === RULES.PNPM13_REMOVED_ENV_COMMAND) {
+    after = rewriteRemovedEnvCommandOnLine(before);
+    missReason = 'pnpm env form requires manual migration to pnpm runtime or pnpm view';
+  }
+
+  if (after === null || after === before) {
+    return { ok: false, reason: missReason };
+  }
+
+  lines[index] = after;
+  return {
+    ok: true,
+    text: lines.join(newline),
+    edit: {
+      line: finding.line,
+      before,
+      after,
+      rule: finding.rule,
+    },
+  };
+}
+
+// ---- Closed-loop in-memory verification ------------------------------------
+
+function rescanFileText({ file, fileKind, source, context }) {
+  if (fileKind === 'dockerfile') {
+    return checkDockerfileSource({
+      file,
+      source,
+      hasWorkspaceYaml: context.hasWorkspaceYaml,
+      hasBuildApproval: context.hasBuildApproval,
+      pnpmPin: context.pnpmPin,
+    }).findings;
+  }
+  if (fileKind === 'workflow' || fileKind === 'action') {
+    return checkWorkflowSource({
+      file,
+      source,
+      isAction: fileKind === 'action',
+      pnpmPin: context.pnpmPin,
+    }).findings;
+  }
+  if (fileKind === 'workspace') {
+    return checkWorkspaceYamlSource({
+      file,
+      source,
+      pnpmPin: context.pnpmPin,
+    }).findings;
+  }
+  return [];
+}
+
+function findingSignature(finding) {
+  return `${finding.rule}\0${finding.key || ''}`;
+}
+
+function countBySignature(findings) {
+  const counts = new Map();
+  for (const f of findings) {
+    const sig = findingSignature(f);
+    counts.set(sig, (counts.get(sig) || 0) + 1);
+  }
+  return counts;
+}
+
+function findIntroducedFindings(beforeFindings, afterFindings) {
+  const beforeCounts = countBySignature(beforeFindings);
+  const seen = new Map();
+  const introduced = [];
+  for (const f of afterFindings) {
+    const sig = findingSignature(f);
+    const nextCount = (seen.get(sig) || 0) + 1;
+    seen.set(sig, nextCount);
+    if (nextCount > (beforeCounts.get(sig) || 0)) {
+      introduced.push(f);
+    }
+  }
+  return introduced;
+}
+
+function runCommonVerificationChecks({
+  file,
+  fileKind,
+  beforeText,
+  afterText,
+  beforeFindings,
+  targetFinding,
+  context,
+  verifyOverride,
+}) {
+  if (fileKind === 'workspace' || fileKind === 'workflow' || fileKind === 'action') {
+    try {
+      const parsed = yaml.load(afterText);
+      if (parsed !== null && parsed !== undefined && (typeof parsed !== 'object' || Array.isArray(parsed))) {
+        return { ok: false, fatal: true, reason: 'rewritten YAML root is no longer a mapping' };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        fatal: true,
+        reason: `rewritten YAML failed to parse (${err.reason || err.message || err})`,
+      };
+    }
+  }
+
+  const afterFindings = rescanFileText({ file, fileKind, source: afterText, context });
+
+  if (verifyOverride) {
+    const custom = verifyOverride({
+      file,
+      fileKind,
+      beforeText,
+      afterText,
+      targetFinding,
+      beforeFindings,
+      afterFindings,
+    });
+    if (custom && custom.ok === false) {
+      return { ok: false, fatal: true, reason: custom.reason || 'rejected by verifier' };
+    }
+  }
+
+  const parseError = afterFindings.find((f) => f.rule === RULES.UNREADABLE_INPUT);
+  if (parseError) {
+    return { ok: false, fatal: true, reason: `parse error introduced (${parseError.short})` };
+  }
+
+  return { ok: true, afterFindings };
+}
+
+function verifyCandidate(params) {
+  const base = runCommonVerificationChecks(params);
+  if (!base.ok) return base;
+
+  const { beforeFindings, targetFinding } = params;
+  const { afterFindings } = base;
+
+  const targetSig = findingSignature(targetFinding);
+  const beforeCount = countBySignature(beforeFindings).get(targetSig) || 0;
+  const afterCount = countBySignature(afterFindings).get(targetSig) || 0;
+  if (afterCount >= beforeCount) {
+    return {
+      ok: false,
+      fatal: true,
+      reason: `target finding '${targetFinding.rule}' remained after rewrite`,
+    };
+  }
+
+  const introduced = findIntroducedFindings(beforeFindings, afterFindings);
+  if (introduced.length > 0) {
+    const summary = introduced.map((f) => `${f.rule}${f.key ? `(${f.key})` : ''}`).join(', ');
+    return {
+      ok: false,
+      fatal: false,
+      reason: `rewrite introduced new finding(s): ${summary}`,
+      newFindings: introduced,
+      afterFindings,
+    };
+  }
+
+  return { ok: true, afterFindings };
+}
+
+function verifyWholeFile({ file, fileKind, original, finalText, context, verifyOverride }) {
+  const beforeFindings = rescanFileText({ file, fileKind, source: original, context });
+  const base = runCommonVerificationChecks({
+    file,
+    fileKind,
+    beforeText: original,
+    afterText: finalText,
+    beforeFindings,
+    targetFinding: null,
+    context,
+    verifyOverride,
+  });
+  if (!base.ok) return { ok: false, reason: base.reason };
+
+  const introduced = findIntroducedFindings(beforeFindings, base.afterFindings);
+  if (introduced.length > 0) {
+    const summary = introduced.map((f) => `${f.rule}${f.key ? `(${f.key})` : ''}`).join(', ');
+    return { ok: false, reason: `final file introduced new finding(s): ${summary}` };
+  }
+
+  if (base.afterFindings.length >= beforeFindings.length) {
+    return { ok: false, reason: 'final file did not reduce finding count' };
+  }
+
+  return { ok: true };
+}
+
+// ---- Span-preserving line rewriters (Dockerfile & workflow) ----------------
+
+/**
+ * Split a line into `{ code, comment }` where `code + comment === line`,
+ * ignoring `#` inside single or double quotes.
+ */
+function splitCodeAndComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\' && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+      let splitAt = i;
+      while (splitAt > 0 && (line[splitAt - 1] === ' ' || line[splitAt - 1] === '\t')) {
+        splitAt -= 1;
+      }
+      return { code: line.slice(0, splitAt), comment: line.slice(splitAt) };
+    }
+  }
+  return { code: line, comment: '' };
+}
+
 /**
  * Replace exactly one `npm_config_*` key token on a line, leaving everything else
- * — indentation, quoting, the value, trailing comments, `\` continuations — alone.
+ * (indentation, quoting, the value, trailing comments, `\` continuations) alone.
  */
 function renameKeyOnLine(line, key) {
   if (!key) return null;
@@ -7358,6 +8489,668 @@ function renameKeyOnLine(line, key) {
   if (renamed === key) return null;
 
   return line.slice(0, index) + renamed + line.slice(index + key.length);
+}
+
+/**
+ * Rewrite `--frozen-lockfile false|true` and `--frozen-lockfile=false|true`
+ * to `--no-frozen-lockfile` or `--frozen-lockfile` outside comments and before `--`.
+ */
+function rewriteFrozenLockfileFlagOnLine(line) {
+  const { code, comment } = splitCodeAndComment(line);
+  const sepMatch = /\s--(?:\s|$)/.exec(code);
+  const head = sepMatch ? code.slice(0, sepMatch.index) : code;
+  const tail = sepMatch ? code.slice(sepMatch.index) : '';
+
+  const re =
+    /--frozen-lockfile(?:=|\s+)(?:"(true|false)"|'(true|false)'|(true|false))(?=$|[\s;&|)])/gi;
+  let changed = false;
+  const nextHead = head.replace(re, (_, q1, q2, bare) => {
+    changed = true;
+    const val = (q1 || q2 || bare).toLowerCase();
+    return val === 'false' ? '--no-frozen-lockfile' : '--frozen-lockfile';
+  });
+
+  if (!changed) return null;
+  return nextHead + tail + comment;
+}
+
+/**
+ * Rewrite discontinued `@pnpm/exe` package references to `pnpm` on a single line,
+ * skipping comments and uninstall commands.
+ */
+function rewriteDiscontinuedExeOnLine(line) {
+  const { code, comment } = splitCodeAndComment(line);
+  const parts = code.split(/(&&|\|\||[;|])/);
+  let changed = false;
+
+  const updatedParts = parts.map((part, idx) => {
+    if (idx % 2 === 1) return part;
+    const shellPart = part.replace(/^\s*(?:RUN\s+|run\s*:\s*)/i, '');
+    if (isUninstallSegment(shellPart)) return part;
+    return part.replace(
+      /(^|[\s"'`=:(,/])@pnpm\/exe(?=$|[@\s"'`,;)|&/])/gi,
+      (_, prefix) => {
+        changed = true;
+        return `${prefix}pnpm`;
+      }
+    );
+  });
+
+  if (!changed) return null;
+  return updatedParts.join('') + comment;
+}
+
+/**
+ * Rewrite deterministic global `pnpm env` commands on a single line:
+ *   - `pnpm env use|add (-g|--global) <ver>` -> `pnpm runtime set node <ver> -g`
+ *   - `pnpm env use|add <ver> (-g|--global)` -> `pnpm runtime set node <ver> -g`
+ *   - `pnpm env list --remote`               -> `pnpm view node versions`
+ */
+function rewriteRemovedEnvCommandOnLine(line) {
+  const { code, comment } = splitCodeAndComment(line);
+  let changed = false;
+
+  const setRe =
+    /(^|[\s;&|(])((?:[^\s"'`;&|(]*[\\/])?pnpm(?:\.cjs|\.exe)?)\s+env\s+(?:use|add)\s+(?:(?:-g|--global)\s+([^\s;&|)]+)|([^\s;&|)-][^\s;&|)]*)\s+(?:-g|--global))(?=$|[\s;&|)])/g;
+  let next = code.replace(setRe, (_, prefix, bin, v1, v2) => {
+    changed = true;
+    return `${prefix}${bin} runtime set node ${v1 || v2} -g`;
+  });
+
+  const listRe =
+    /(^|[\s;&|(])((?:[^\s"'`;&|(]*[\\/])?pnpm(?:\.cjs|\.exe)?)\s+env\s+list\s+--remote(?=$|[\s;&|)])/g;
+  next = next.replace(listRe, (_, prefix, bin) => {
+    changed = true;
+    return `${prefix}${bin} view node versions`;
+  });
+
+  if (!changed) return null;
+  return next + comment;
+}
+
+// ---- Span-preserving pnpm-workspace.yaml codemods --------------------------
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function findActualKey(obj, camelTarget) {
+  if (!isPlainObject(obj)) return null;
+  for (const key of Object.keys(obj)) {
+    if (toCamelCase(key) === camelTarget) return key;
+  }
+  return null;
+}
+
+function parseYamlLineParts(line) {
+  const indent = /^[ ]*/.exec(line)[0];
+  const rest = line.slice(indent.length);
+  const key = parseYamlMappingKey(rest);
+  if (key === null) return null;
+
+  let rawKeyEnd;
+  let quote = '';
+  if (rest[0] === '"' || rest[0] === "'") {
+    quote = rest[0];
+    let i = 1;
+    while (i < rest.length) {
+      if (quote === '"' && rest[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (quote === "'" && rest[i] === "'" && rest[i + 1] === "'") {
+        i += 2;
+        continue;
+      }
+      if (rest[i] === quote) {
+        rawKeyEnd = i + 1;
+        break;
+      }
+      i += 1;
+    }
+    if (rawKeyEnd === undefined) return null;
+  } else {
+    const sep = /:(?:\s|$)/.exec(rest);
+    if (!sep) return null;
+    rawKeyEnd = sep.index;
+  }
+
+  const rawKey = rest.slice(0, rawKeyEnd);
+  const afterKey = rest.slice(rawKeyEnd);
+  const colonMatch = /^(\s*:\s*)(.*)$/.exec(afterKey);
+  if (!colonMatch) return null;
+
+  const colonSep = colonMatch[1];
+  const { code: rawValue, comment } = splitCodeAndComment(colonMatch[2]);
+  return { indent, key, rawKey, quote, colonSep, rawValue: rawValue.trimEnd(), comment };
+}
+
+function replaceYamlKeyOnLine(line, newKey) {
+  const parts = parseYamlLineParts(line);
+  if (!parts) return null;
+  const formattedKey = parts.quote ? `${parts.quote}${newKey}${parts.quote}` : newKey;
+  return `${parts.indent}${formattedKey}${parts.colonSep}${parts.rawValue}${parts.comment}`;
+}
+
+function findBlockSpan(lines, pathSegments) {
+  let startIdx = 0;
+  let parentIndent = -1;
+  let matchedStart = -1;
+  let matchedIndent = 0;
+
+  for (const segment of pathSegments) {
+    let childIndent = parentIndent === -1 ? 0 : null;
+    let found = -1;
+
+    for (let i = startIdx; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (/^\s*(?:#.*)?$/.test(line)) continue;
+      const indent = /^[ ]*/.exec(line)[0].length;
+      if (parentIndent >= 0 && indent <= parentIndent) break;
+      if (childIndent === null) childIndent = indent;
+      if (indent !== childIndent) continue;
+      if (parseYamlMappingKey(line.slice(indent)) === segment) {
+        found = i;
+        break;
+      }
+    }
+
+    if (found === -1) return null;
+    matchedStart = found;
+    matchedIndent = /^[ ]*/.exec(lines[found])[0].length;
+    parentIndent = matchedIndent;
+    startIdx = found + 1;
+  }
+
+  let end = lines.length;
+  for (let i = matchedStart + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*(?:#.*)?$/.test(line)) continue;
+    const indent = /^[ ]*/.exec(line)[0].length;
+    if (indent <= matchedIndent) {
+      end = i;
+      break;
+    }
+  }
+
+  // Leave trailing blank lines and sibling-level comments attached to the following key.
+  while (end > matchedStart + 1) {
+    const prev = lines[end - 1];
+    if (prev.trim() === '') {
+      end -= 1;
+      continue;
+    }
+    const prevIndent = /^[ ]*/.exec(prev)[0].length;
+    if (prev.trim().startsWith('#') && prevIndent <= matchedIndent) {
+      end -= 1;
+      continue;
+    }
+    break;
+  }
+
+  return { start: matchedStart, end, indent: matchedIndent };
+}
+
+function detectChildIndent(lines, span) {
+  for (let i = span.start + 1; i < span.end; i += 1) {
+    const line = lines[i];
+    if (/^\s*(?:#.*)?$/.test(line)) continue;
+    const indent = /^[ ]*/.exec(line)[0].length;
+    if (indent > span.indent) return ' '.repeat(indent);
+  }
+  return ' '.repeat(span.indent + 2);
+}
+
+function makeWorkspaceEdit(lines, start, end, replacementLines, rule) {
+  const before = lines.slice(start, end).join('\n');
+  const after = replacementLines.join('\n');
+  const edit = {
+    line: start + 1,
+    before,
+    after,
+    rule,
+  };
+  if (replacementLines.length === 0) edit.removed = true;
+  return edit;
+}
+
+/**
+ * Migrate a top-level workspace key into a nested parent mapping (creating the parent
+ * in-place if absent, or appending into an existing block mapping if present).
+ */
+function nestEntriesIntoParent({ lines, newline, doc, span, parentPath, entries, rule }) {
+  const parentTop = findActualKey(doc, toCamelCase(parentPath[0]));
+  const hasParent = parentTop !== null;
+
+  if (!hasParent) {
+    const parentKey = parentPath[0];
+    const replacement = [
+      `${parentKey}:`,
+      ...entries.map((e) => `  ${e.formattedKey}: ${e.rawValue}${e.comment || ''}`),
+    ];
+    const edit = makeWorkspaceEdit(lines, span.start, span.end, replacement, rule);
+    const next = lines.slice();
+    next.splice(span.start, span.end - span.start, ...replacement);
+    return { ok: true, text: next.join(newline), edit };
+  }
+
+  // Resolve target object and YAML span along parentPath.
+  let targetObj = doc[parentTop];
+  const resolvedPath = [parentTop];
+  for (let i = 1; i < parentPath.length; i += 1) {
+    if (!isPlainObject(targetObj)) {
+      return { ok: false, reason: `'${resolvedPath.join('.')}' is not a YAML mapping` };
+    }
+    const seg = findActualKey(targetObj, toCamelCase(parentPath[i]));
+    if (!seg) {
+      return { ok: false, reason: `'${parentPath.join('.')}' does not exist as a block mapping` };
+    }
+    resolvedPath.push(seg);
+    targetObj = targetObj[seg];
+  }
+
+  if (!isPlainObject(targetObj)) {
+    return { ok: false, reason: `'${resolvedPath.join('.')}' is not a YAML mapping` };
+  }
+
+  const parentSpan = findBlockSpan(lines, resolvedPath);
+  if (!parentSpan) {
+    return { ok: false, reason: `could not locate block span for '${resolvedPath.join('.')}'` };
+  }
+  const parentHeader = parseYamlLineParts(lines[parentSpan.start]);
+  if (parentHeader && parentHeader.rawValue.startsWith('{')) {
+    return { ok: false, reason: `cannot safely merge into flow-style '${resolvedPath.join('.')}'` };
+  }
+
+  const toAdd = [];
+  for (const entry of entries) {
+    const existingKey = entry.exactKey
+      ? (Object.prototype.hasOwnProperty.call(targetObj, entry.key) ? entry.key : null)
+      : findActualKey(targetObj, toCamelCase(entry.key));
+    if (existingKey !== null) {
+      if (entry.skipIfPresent) continue;
+      return {
+        ok: false,
+        reason: `'${resolvedPath.join('.')}.${existingKey}' already exists`,
+      };
+    }
+    toAdd.push(entry);
+  }
+
+  const childIndent = detectChildIndent(lines, parentSpan);
+  const insertedLines = toAdd.map(
+    (e) => `${childIndent}${e.formattedKey}: ${e.rawValue}${e.comment || ''}`
+  );
+
+  const edit = makeWorkspaceEdit(
+    lines,
+    span.start,
+    span.end,
+    insertedLines.length > 0 ? insertedLines : [],
+    rule
+  );
+
+  const next = lines.slice();
+  // Apply higher index splice first so lower indices remain valid.
+  if (parentSpan.end > span.start) {
+    if (insertedLines.length > 0) next.splice(parentSpan.end, 0, ...insertedLines);
+    next.splice(span.start, span.end - span.start);
+  } else {
+    next.splice(span.start, span.end - span.start);
+    if (insertedLines.length > 0) next.splice(parentSpan.end, 0, ...insertedLines);
+  }
+
+  return { ok: true, text: next.join(newline), edit };
+}
+
+function rewriteLockfileV9Line(line) {
+  const { code, comment } = splitCodeAndComment(line);
+  // Block line: `  format: v9` / `  format: "V9"` / `  format: 'v9'`
+  const blockRe = /^(\s*(?:["']?format["']?)\s*:\s*)(['"]?)v9(\2)(\s*)$/i;
+  const blockMatch = blockRe.exec(code);
+  if (blockMatch) {
+    return `${blockMatch[1]}${blockMatch[2]}v13${blockMatch[3]}${blockMatch[4]}${comment}`;
+  }
+  // Flow line: `lockfile: { format: v9 }`
+  const flowRe = /(\bformat\s*:\s*)(['"]?)v9(\2)(?=\s*[,}])/i;
+  if (flowRe.test(code)) {
+    return code.replace(flowRe, '$1$2v13$3') + comment;
+  }
+  return null;
+}
+
+function applyRenameMappingCodemod({ lines, newline, doc, span, codemod, rule }) {
+  if (span.end <= span.start + 1) {
+    return { ok: false, reason: `cannot rewrite non-block '${codemod.key}' mapping` };
+  }
+
+  const childIndentLen = detectChildIndent(lines, span).length;
+  const renamedChildren = [];
+  const nextChildKeys = [];
+
+  for (let i = span.start + 1; i < span.end; i += 1) {
+    const rawLine = lines[i];
+    const indentLen = /^[ ]*/.exec(rawLine)[0].length;
+    if (/^\s*(?:#.*)?$/.test(rawLine) || indentLen !== childIndentLen) {
+      renamedChildren.push(rawLine);
+      continue;
+    }
+    const parts = parseYamlLineParts(rawLine);
+    if (!parts) {
+      renamedChildren.push(rawLine);
+      continue;
+    }
+    const camel = toCamelCase(parts.key);
+    const renamed =
+      codemod.childRenames && Object.prototype.hasOwnProperty.call(codemod.childRenames, camel)
+        ? codemod.childRenames[camel]
+        : null;
+    if (renamed) {
+      nextChildKeys.push(toCamelCase(renamed));
+      renamedChildren.push(replaceYamlKeyOnLine(rawLine, renamed) || rawLine);
+    } else {
+      nextChildKeys.push(camel);
+      renamedChildren.push(rawLine);
+    }
+  }
+
+  const existingTarget = findActualKey(doc, toCamelCase(codemod.target));
+  if (!existingTarget) {
+    const nextHeader = replaceYamlKeyOnLine(lines[span.start], codemod.target);
+    if (!nextHeader) return { ok: false, reason: `could not rename '${codemod.key}'` };
+    const replacement = [nextHeader, ...renamedChildren];
+    const edit = makeWorkspaceEdit(lines, span.start, span.end, replacement, rule);
+    const next = lines.slice();
+    next.splice(span.start, span.end - span.start, ...replacement);
+    return { ok: true, text: next.join(newline), edit };
+  }
+
+  // Merge non-colliding children into an existing block mapping (e.g. auditLevel + auditConfig).
+  const targetObj = doc[existingTarget];
+  if (!isPlainObject(targetObj)) {
+    return { ok: false, reason: `'${existingTarget}' already exists and is not a mapping` };
+  }
+  for (const childCamel of nextChildKeys) {
+    if (findActualKey(targetObj, childCamel) !== null) {
+      return { ok: false, reason: `'${existingTarget}' already defines '${childCamel}'` };
+    }
+  }
+  const targetSpan = findBlockSpan(lines, [existingTarget]);
+  if (!targetSpan) {
+    return { ok: false, reason: `could not locate block span for '${existingTarget}'` };
+  }
+  const targetHeader = parseYamlLineParts(lines[targetSpan.start]);
+  if (targetHeader && targetHeader.rawValue.startsWith('{')) {
+    return { ok: false, reason: `cannot merge into flow-style '${existingTarget}'` };
+  }
+
+  const targetIndent = detectChildIndent(lines, targetSpan);
+  const reindented = renamedChildren.map((line) => {
+    if (line.trim() === '') return line;
+    const indentLen = /^[ ]*/.exec(line)[0].length;
+    const delta = targetIndent.length - childIndentLen;
+    if (delta === 0) return line;
+    if (delta > 0) return ' '.repeat(delta) + line;
+    return line.slice(Math.min(-delta, indentLen));
+  });
+
+  const edit = makeWorkspaceEdit(lines, span.start, span.end, reindented, rule);
+  const next = lines.slice();
+  if (targetSpan.end > span.start) {
+    next.splice(targetSpan.end, 0, ...reindented);
+    next.splice(span.start, span.end - span.start);
+  } else {
+    next.splice(span.start, span.end - span.start);
+    next.splice(targetSpan.end, 0, ...reindented);
+  }
+  return { ok: true, text: next.join(newline), edit };
+}
+
+function applyWorkspaceCodemod(text, newline, finding) {
+  const lines = text.split(/\r?\n/);
+
+  if (finding.rule === RULES.PNPM13_LOCKFILE_V9) {
+    const idx = finding.line - 1;
+    const before = lines[idx];
+    if (before === undefined) return { ok: false, reason: 'line no longer exists' };
+    const after = rewriteLockfileV9Line(before);
+    if (!after || after === before) {
+      return { ok: false, reason: 'could not locate lockfile.format v9 value on that line' };
+    }
+    lines[idx] = after;
+    return {
+      ok: true,
+      text: lines.join(newline),
+      edit: { line: finding.line, before, after, rule: finding.rule },
+    };
+  }
+
+  let doc;
+  try {
+    doc = yaml.load(text);
+  } catch (err) {
+    return { ok: false, reason: `invalid YAML (${err.reason || err.message || err})` };
+  }
+  if (!isPlainObject(doc)) {
+    return { ok: false, reason: 'workspace file is not a YAML mapping' };
+  }
+
+  const span = findBlockSpan(lines, [finding.key]);
+  if (!span) {
+    return { ok: false, reason: `could not locate top-level key '${finding.key}'` };
+  }
+
+  if (finding.rule === RULES.PNPM12_UNKNOWN_WORKSPACE_SETTING) {
+    const suggestion = closestKnownSetting(finding.key);
+    if (!suggestion || suggestion.distance > NEAR_MISS_DISTANCE) {
+      return { ok: false, reason: `no confident typo match for '${finding.key}'` };
+    }
+    if (findActualKey(doc, toCamelCase(suggestion.name)) !== null) {
+      return { ok: false, reason: `'${suggestion.name}' already exists in pnpm-workspace.yaml` };
+    }
+    const before = lines[span.start];
+    const after = replaceYamlKeyOnLine(before, suggestion.name);
+    if (!after || after === before) {
+      return { ok: false, reason: `could not rewrite key '${finding.key}'` };
+    }
+    lines[span.start] = after;
+    return {
+      ok: true,
+      text: lines.join(newline),
+      edit: { line: span.start + 1, before, after, rule: finding.rule },
+    };
+  }
+
+  if (finding.rule !== RULES.PNPM13_DEPRECATED_WORKSPACE_SETTING) {
+    return { ok: false, reason: `unsupported workspace rule '${finding.rule}'` };
+  }
+
+  const codemod = getWorkspaceSettingCodemod(finding.key);
+  if (!codemod) {
+    return { ok: false, reason: `'${finding.key}' requires manual migration` };
+  }
+
+  const value = doc[finding.key];
+  const headerParts = parseYamlLineParts(lines[span.start]);
+  const inlineComment = headerParts ? headerParts.comment : '';
+
+  if (codemod.kind === 'remove') {
+    const edit = makeWorkspaceEdit(lines, span.start, span.end, [], finding.rule);
+    const next = lines.slice();
+    next.splice(span.start, span.end - span.start);
+    return { ok: true, text: next.join(newline), edit };
+  }
+
+  if (codemod.kind === 'bool-to-enum') {
+    if (typeof value !== 'boolean' || span.end !== span.start + 1) {
+      return { ok: false, reason: `'${finding.key}' value is not a single-line boolean` };
+    }
+    if (findActualKey(doc, toCamelCase(codemod.target)) !== null) {
+      return { ok: false, reason: `'${codemod.target}' already exists in pnpm-workspace.yaml` };
+    }
+    const mapped = value ? codemod.whenTrue : codemod.whenFalse;
+    const before = lines[span.start];
+    const after = `${codemod.target}: ${mapped}${inlineComment}`;
+    lines[span.start] = after;
+    return {
+      ok: true,
+      text: lines.join(newline),
+      edit: { line: span.start + 1, before, after, rule: finding.rule },
+    };
+  }
+
+  if (codemod.kind === 'nest-scalar') {
+    if (
+      span.end !== span.start + 1 ||
+      !headerParts ||
+      !headerParts.rawValue ||
+      typeof value === 'object'
+    ) {
+      return { ok: false, reason: `'${finding.key}' value is not a single-line scalar` };
+    }
+    return nestEntriesIntoParent({
+      lines,
+      newline,
+      doc,
+      span,
+      parentPath: [codemod.parent],
+      entries: [
+        {
+          key: codemod.child,
+          formattedKey: codemod.child,
+          rawValue: headerParts.rawValue,
+          comment: inlineComment,
+        },
+      ],
+      rule: finding.rule,
+    });
+  }
+
+  if (codemod.kind === 'bool-to-nested-when-true') {
+    if (typeof value !== 'boolean' || span.end !== span.start + 1) {
+      return { ok: false, reason: `'${finding.key}' value is not a single-line boolean` };
+    }
+    if (!value) {
+      const edit = makeWorkspaceEdit(lines, span.start, span.end, [], finding.rule);
+      const next = lines.slice();
+      next.splice(span.start, span.end - span.start);
+      return { ok: true, text: next.join(newline), edit };
+    }
+    const existingParentKey = findActualKey(doc, toCamelCase(codemod.parent));
+    if (existingParentKey && isPlainObject(doc[existingParentKey])) {
+      const existingChildKey = findActualKey(doc[existingParentKey], toCamelCase(codemod.child));
+      if (
+        existingChildKey !== null &&
+        String(doc[existingParentKey][existingChildKey]).toLowerCase() ===
+          String(codemod.whenTrue).toLowerCase()
+      ) {
+        const edit = makeWorkspaceEdit(lines, span.start, span.end, [], finding.rule);
+        const next = lines.slice();
+        next.splice(span.start, span.end - span.start);
+        return { ok: true, text: next.join(newline), edit };
+      }
+    }
+    return nestEntriesIntoParent({
+      lines,
+      newline,
+      doc,
+      span,
+      parentPath: [codemod.parent],
+      entries: [
+        {
+          key: codemod.child,
+          formattedKey: codemod.child,
+          rawValue: codemod.whenTrue,
+          comment: inlineComment,
+        },
+      ],
+      rule: finding.rule,
+    });
+  }
+
+  if (codemod.kind === 'bool-to-structured-field') {
+    if (typeof value !== 'boolean' || span.end !== span.start + 1) {
+      return { ok: false, reason: `'${finding.key}' value is not a single-line boolean` };
+    }
+    const existingParentKey = findActualKey(doc, toCamelCase(codemod.parent));
+    if (existingParentKey) {
+      const parentObj = doc[existingParentKey];
+      if (!isPlainObject(parentObj) || !isPlainObject(parentObj[codemod.entriesKey])) {
+        return {
+          ok: false,
+          reason: `'${existingParentKey}' uses flat layout; restructure under '${codemod.entriesKey}' manually`,
+        };
+      }
+    }
+    return nestEntriesIntoParent({
+      lines,
+      newline,
+      doc,
+      span,
+      parentPath: [codemod.parent],
+      entries: [
+        {
+          key: codemod.child,
+          formattedKey: codemod.child,
+          rawValue: value ? codemod.whenTrue : codemod.whenFalse,
+          comment: inlineComment,
+        },
+      ],
+      rule: finding.rule,
+    });
+  }
+
+  if (codemod.kind === 'rename-mapping') {
+    if (!isPlainObject(value)) {
+      return { ok: false, reason: `'${finding.key}' is not a YAML mapping` };
+    }
+    return applyRenameMappingCodemod({
+      lines,
+      newline,
+      doc,
+      span,
+      codemod,
+      rule: finding.rule,
+    });
+  }
+
+  if (codemod.kind === 'ignored-optional-to-overrides') {
+    if (
+      !Array.isArray(value) ||
+      value.length === 0 ||
+      !value.every((entry) => typeof entry === 'string' && entry.trim() !== '')
+    ) {
+      return { ok: false, reason: `'${finding.key}' must be a non-empty list of package names` };
+    }
+    const existingOverrides = findActualKey(doc, 'overrides');
+    const structured =
+      existingOverrides !== null &&
+      isPlainObject(doc[existingOverrides]) &&
+      isPlainObject(doc[existingOverrides].rules);
+    const parentPath = structured ? ['overrides', 'rules'] : ['overrides'];
+    const entries = value.map((pkg) => {
+      const selector = `${pkg.trim()}:optional`;
+      return {
+        key: selector,
+        exactKey: true,
+        skipIfPresent: true,
+        formattedKey: JSON.stringify(selector),
+        rawValue: '"-"',
+        comment: '',
+      };
+    });
+    return nestEntriesIntoParent({
+      lines,
+      newline,
+      doc,
+      span,
+      parentPath,
+      entries,
+      rule: finding.rule,
+    });
+  }
+
+  return { ok: false, reason: `unsupported codemod kind '${codemod.kind}'` };
 }
 
 function describe(err) {
@@ -7381,10 +9174,20 @@ function formatFixReport(fixResult, { dryRun = false } = {}) {
       out.push(`  ${file}`);
       for (const edit of edits) {
         if (edit.inserted) {
-          out.push(`    + ${edit.line}: ${edit.after.trim()}`);
+          for (const line of String(edit.after).split(/\r?\n/)) {
+            out.push(`    + ${edit.line}: ${line.trim()}`);
+          }
+        } else if (edit.removed) {
+          for (const line of String(edit.before).split(/\r?\n/)) {
+            out.push(`    - ${edit.line}: ${line.trim()}`);
+          }
         } else {
-          out.push(`    - ${edit.line}: ${edit.before.trim()}`);
-          out.push(`    + ${edit.line}: ${edit.after.trim()}`);
+          for (const line of String(edit.before).split(/\r?\n/)) {
+            out.push(`    - ${edit.line}: ${line.trim()}`);
+          }
+          for (const line of String(edit.after).split(/\r?\n/)) {
+            out.push(`    + ${edit.line}: ${line.trim()}`);
+          }
         }
       }
     }
@@ -7406,7 +9209,7 @@ function formatFixReport(fixResult, { dryRun = false } = {}) {
     }
     if (fixResult.unfixable.some((f) => f.rule === RULES.PACKAGE_JSON_PNPM_FIELD)) {
       out.push('');
-      out.push("  The 'pnpm' field is migrated by pnpm's own codemod — run:");
+      out.push("  The 'pnpm' field is migrated by pnpm's own codemod. Run:");
       out.push('    pnpx codemod run pnpm-v10-to-v11');
     }
   }
@@ -7414,7 +9217,15 @@ function formatFixReport(fixResult, { dryRun = false } = {}) {
   return out.join('\n');
 }
 
-module.exports = { applyFixes, formatFixReport, renameKeyOnLine, FIXABLE_RULES };
+module.exports = {
+  applyFixes,
+  formatFixReport,
+  renameKeyOnLine,
+  rewriteFrozenLockfileFlagOnLine,
+  rewriteDiscontinuedExeOnLine,
+  rewriteRemovedEnvCommandOnLine,
+  FIXABLE_RULES,
+};
 
 });
 
@@ -7430,6 +9241,7 @@ const { checkWorkflows } = require('./check-workflows.js');
 const { checkWorkspaceYaml } = require('./check-workspace-yaml.js');
 const { checkPackageJson, BUILD_APPROVAL_KEYS } = require('./check-package-json.js');
 const { checkNpmrc } = require('./check-npmrc.js');
+const { verifyWithLivePnpm, parseVerifySpec } = require('./verify-live.js');
 const { RULES, ALL_RULES, makeFinding, sortFindings } = require('./findings.js');
 const { formatText, formatJson, formatSarif } = require('./report.js');
 
@@ -7465,6 +9277,7 @@ class ScanError extends Error {
 function scan(options = {}) {
   const mode = normalizeMode(options.mode);
   const ignored = normalizeIgnore(options.ignore); // validate before doing any work
+  const verifySpec = normalizeVerifyWith(options.verifyWith);
   const rootDir = resolveRoot(options.dir);
 
   const { dockerfiles, workflows, actions, packageJsons, npmrcFiles, errors } =
@@ -7535,6 +9348,19 @@ function scan(options = {}) {
     })
   );
 
+  let verification = null;
+  if (verifySpec) {
+    const live = verifyWithLivePnpm({
+      rootDir,
+      spec: verifySpec,
+      staticFindings: findings,
+      runner: options.verifyRunner,
+    });
+    findings.push(...live.findings);
+    const { findings: _liveFindings, ...verificationSummary } = live;
+    verification = verificationSummary;
+  }
+
   const kept = findings.filter((f) => !ignored.has(f.rule));
   const suppressed = findings.length - kept.length;
 
@@ -7556,9 +9382,12 @@ function scan(options = {}) {
     ignored: [...ignored].sort(),
     suppressed,
     hasWorkspaceYaml,
+    hasBuildApproval,
+    pnpmPin: pkgResult.pnpmPin,
     scanned,
     fail,
     warn,
+    ...(verification ? { verification } : {}),
     summary: buildSummary({ fail, warn, scanned, hasWorkspaceYaml, suppressed }),
     exitCode: mode === 'fail' && fail.length > 0 ? 1 : 0,
   };
@@ -7650,6 +9479,15 @@ function normalizeMode(mode) {
   return value;
 }
 
+function normalizeVerifyWith(spec) {
+  if (spec === undefined || spec === null || spec === '') return null;
+  try {
+    return parseVerifySpec(String(spec)).raw;
+  } catch (err) {
+    throw new ScanError(err.message, 'BAD_VERIFY_WITH');
+  }
+}
+
 function resolveRoot(dir) {
   const target = dir === undefined || dir === null || dir === '' ? '.' : String(dir);
   const abs = path.resolve(target);
@@ -7705,6 +9543,7 @@ function fileExists(absPath) {
 
 module.exports = {
   scan,
+  verifyWithLivePnpm,
   formatText,
   formatJson,
   formatSarif,
