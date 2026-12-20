@@ -9,6 +9,8 @@
  * the requested pnpm binary is unavailable.
  */
 
+const fs = require('node:fs');
+const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { RULES, makeFinding } = require('./findings.js');
 const { toCamelCase } = require('./pnpm-settings.js');
@@ -68,16 +70,72 @@ function versionMatchesSpec(actual, spec) {
   return false;
 }
 
+function resolveWinCmdTarget(cmdPath) {
+  try {
+    const text = fs.readFileSync(cmdPath, 'utf8');
+    // Match npm/corepack `%dp0%\...` shim targets or quoted `"node.exe" "script.js"` wrappers.
+    const dp0 = '%dp0%\\';
+    const dpIdx = text.indexOf(dp0);
+    if (dpIdx !== -1) {
+      const start = dpIdx + dp0.length;
+      let end = start;
+      while (end < text.length && !/[\r\n"\s]/.test(text[end])) end += 1;
+      const candidate = path.resolve(path.dirname(cmdPath), text.slice(start, end));
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    for (const rawLine of text.split(/\r?\n/)) {
+      const tokens = [];
+      let i = 0;
+      while (i < rawLine.length) {
+        if (rawLine[i] === '"') {
+          const end = rawLine.indexOf('"', i + 1);
+          if (end === -1) break;
+          tokens.push(rawLine.slice(i + 1, end));
+          i = end + 1;
+        } else {
+          i += 1;
+        }
+      }
+      for (const tok of tokens) {
+        if (/\.(?:[cm]?js)$/i.test(tok) && fs.existsSync(tok)) return tok;
+      }
+    }
+  } catch {
+    /* unreadable shim */
+  }
+  return null;
+}
+
+function resolveOnPathWindows(binName) {
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  for (const dir of pathEnv.split(';')) {
+    if (!dir) continue;
+    for (const ext of ['.exe', '.cmd', '.bat']) {
+      const full = path.join(dir, `${binName}${ext}`);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+  return binName;
+}
+
 function defaultRunner(command, args, opts = {}) {
+  let target = command;
   const isWin = process.platform === 'win32';
-  const hasPathSep = command.includes('/') || command.includes('\\');
-  const needsWinShell = isWin && (!hasPathSep || /\.(?:cmd|bat)$/i.test(command));
-  const res = spawnSync(command, args, {
+  if (isWin && !target.includes('/') && !target.includes('\\')) {
+    target = resolveOnPathWindows(target);
+  }
+  if (isWin && /\.(?:cmd|bat)$/i.test(target)) {
+    const unwrapped = resolveWinCmdTarget(target);
+    if (unwrapped) target = unwrapped;
+  }
+  const execCmd = /\.(?:[cm]?js)$/i.test(target) ? process.execPath : target;
+  const execArgs = /\.(?:[cm]?js)$/i.test(target) ? [target, ...args] : args;
+  const res = spawnSync(execCmd, execArgs, {
     cwd: opts.cwd,
     encoding: 'utf8',
     timeout: opts.timeoutMs || DEFAULT_TIMEOUT_MS,
     windowsHide: true,
-    shell: needsWinShell,
+    shell: false,
     env: {
       ...process.env,
       COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
@@ -183,7 +241,7 @@ function firstDiagnosticLine(text) {
 function extractSettingKeysFromMessage(message) {
   const keys = new Set();
   const listMatch =
-    /(?:unknown|unrecognized|deprecated)\s+(?:workspace\s+)?settings?\s*:\s*([^\n.]+)/i.exec(message);
+    /(?:unknown|unrecognized|deprecated)[ \t]+(?:workspace[ \t]+)?settings?[ \t]*:([^\n.]+)/i.exec(message);
   if (listMatch) {
     for (const part of listMatch[1].split(',')) {
       const cleaned = part.trim().replace(/^['"`]|['"`]$/g, '');
