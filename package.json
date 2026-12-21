@@ -1,6 +1,6 @@
 {
   "name": "pnpm11-ci-guard",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "Detect pnpm v11, v12, and v13 breakage in Dockerfiles, GitHub Actions workflows, pnpm-workspace.yaml, and package.json: ignored npm_config_* env vars, dropped 'pnpm' field, missing COPY pnpm-workspace.yaml, removed CLI flags, deprecated pnpm 13 workspace settings, and discontinued @pnpm/exe references.",
   "keywords": [
     "pnpm",
