@@ -1,0 +1,52 @@
+{
+  "title": "pnpm11-ci-guard",
+  "repo_slug": "pnpm11-ci-guard",
+  "category": "CI / MIGRATION",
+  "meta_right": "v1.7.1 · NODE 18.17+ · MIT",
+  "tagline": "Detect and fix pnpm v11, v12, and v13 silent failures in Dockerfiles and CI workflows.",
+  "schematic": "lint",
+  "status": "ok",
+  "metrics": [
+    ["RULES", "20 (v11 to v13)"],
+    ["RUNTIME DEPS", "1 (js-yaml)"],
+    ["OUTPUTS", "Text / JSON / SARIF"],
+    ["NODE / ACTION", ">= 18.17 / node24"]
+  ],
+  "buttons": [
+    {"label": "QUICK START", "primary": true},
+    {"label": "RELEASE v1.7.1"},
+    {"label": "NPM PACKAGE"}
+  ],
+  "pipeline": [
+    {"title": "Discover", "lines": ["Dockerfiles & CI YAML", "Actions, npmrc, pkg"]},
+    {"title": "Parse", "lines": ["Structural YAML AST", "Dockerfile RUN/ENV"]},
+    {"title": "Guard Rules", "lines": ["20 v11/v12/v13 checks", "Cross-file analysis"], "accent": true},
+    {"title": "Verified Fix", "lines": ["In-memory re-scan", "Span-preserving edit"]},
+    {"title": "Report", "lines": ["CLI, JSON, SARIF 2.1", "PR annotations + exit"]}
+  ],
+  "telemetry_chart": {
+    "subtitle": "REAL-WORLD CORPORA / 15 + 20 REPOS",
+    "rows": [
+      {"label": "v10-v11 rule precision", "pct": 1.0, "value": "21/21 true pos (0 FP)", "tone": "forest"},
+      {"label": "v12 corpus false alarms", "pct": 0.05, "value": "0 across 20 pnpm repos", "tone": "forest"},
+      {"label": "git+ssh URL filter", "pct": 0.97, "value": "94/97 noise skipped", "tone": "accent"},
+      {"label": "Workspace keys known", "pct": 1.0, "value": "64/64 corpus keys hit", "tone": "neutral"}
+    ]
+  },
+  "demo": {
+    "title": "pnpm11-ci-guard · bash",
+    "lines": [
+      {"kind": "cmd", "text": "npx pnpm11-ci-guard --dir examples/broken-project"},
+      {"kind": "accent", "text": "=== FAIL ==="},
+      {"kind": "out", "text": "  Dockerfile: missing COPY pnpm-workspace.yaml (pnpm install at line 17)"},
+      {"kind": "out", "text": "  Dockerfile:22: pnpm rebuild runs 'rebuild' script, not built-in (use pnpm pm rebuild)"},
+      {"kind": "out", "text": "  package.json: 'pnpm' field ignored by pnpm v11, move to pnpm-workspace.yaml"},
+      {"kind": "dim", "text": "  + 7 WARN: npm_config_* env vars in Dockerfile and ci.yml, missing ENV CI=true"},
+      {"kind": "ok", "text": "3 fail, 7 warn | exit 1 | run --fix-dry-run to preview safe rewrites"}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "npm": "pnpm11-ci-guard"
+  }
+}
