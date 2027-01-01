@@ -3,6 +3,40 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2027-01-01
+
+### Added
+
+- **GitHub Action `sarif-file` and `verify-with` inputs plus `sarif` output (`action.yml`, `src/action-main.js`, `dist/action.js`).**
+  Workflows can now write SARIF 2.1.0 reports directly for GitHub Code Scanning (creating parent
+  directories as needed and writing before exiting non-zero so `if: always()` `upload-sarif` steps
+  still find the file when `mode: fail` exits 1), consume the `sarif` step output, and run opt-in
+  read-only `pnpm config list --json` differential checks via `verify-with`. Extracted
+  `writeTargetFile` to unify file writes and warning handling across `appendToFileCommand` and
+  `writeSarifFile`.
+- **`pnpm13-docker-global-virtual-store` (FAIL or WARN).**
+  Adds stage-aware detection in `src/check-dockerfiles.js` for multi-stage Dockerfiles that run
+  `pnpm install` or `pnpm i` in an earlier stage and `COPY --from=<stage>` a `node_modules`
+  directory into a runtime stage without configuring `virtualStoreType: project`,
+  `nodeLinker: hoisted`, `symlink: false`, an equivalent `ENV`/`ARG`/inline/CLI override, or a
+  copy from a `pnpm deploy` target directory. Tracks 0-based numeric stage references,
+  case-insensitive aliases, stage inheritance, `WORKDIR`, and instruction-order overrides.
+  Does not exempt deprecated/removed `enableGlobalVirtualStore: false`. Emits `FAIL` on pnpm
+  `>=13` pins and `WARN` otherwise, pointing at the `COPY --from=...` line. Registered in
+  `src/findings.js`, `src/sarif.js`, and CLI `--help`.
+
+### Changed
+
+- **pnpm 12.31.0 / 13.0.0-alpha workspace settings snapshot (`src/pnpm-settings.js`).**
+  Updated `SNAPSHOT_DATE` to `2026-12-25` and `SNAPSHOT_PNPM_VERSION` to `12.31.0 / 13.0.0-alpha`,
+  with regression tests confirming pnpm 12.31 workspace shapes (`permissions.unused: prune`,
+  `patchedDependencies.unused: prune`, and global `tools.github.mirror`) produce zero false
+  positives.
+- **Reused `stripQuotes` from `src/dockerfile-parse.js` and shared `parseCopyArgs` with
+  `copiesWholeContext` in `src/check-dockerfiles.js`.**
+- **Updated `test/action.test.js`, `test/new-rules.test.js`, and added
+  `test/v13-docker-store.test.js`** (217 tests total) and regenerated `dist/action.js`.
+
 ## [1.7.1] - 2026-12-21
 
 ### Changed

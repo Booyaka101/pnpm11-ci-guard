@@ -582,12 +582,12 @@ test('workflow, composite action, and multi-line Dockerfile detect explicit --fr
   assert.equal(fixResult.skipped.length, 0);
 });
 
-test('pnpm 12.29 / 13.0.0-alpha.0 workspace settings snapshot recognises all new keys and normalises kebab-case', (t) => {
+test('pnpm 12.31 / 13.0.0-alpha workspace settings snapshot recognises all new keys and normalises kebab-case', (t) => {
   const fs = require('node:fs');
   const os = require('node:os');
 
-  assert.equal(SNAPSHOT_DATE, '2026-12-11');
-  assert.equal(SNAPSHOT_PNPM_VERSION, '12.29.0 / 13.0.0-alpha.0');
+  assert.equal(SNAPSHOT_DATE, '2026-12-25');
+  assert.equal(SNAPSHOT_PNPM_VERSION, '12.31.0 / 13.0.0-alpha');
 
   assert.deepEqual(KNOWN_SETTINGS, [...new Set(KNOWN_SETTINGS)].sort());
   assert.deepEqual(REFUSED_SETTINGS, [...new Set(REFUSED_SETTINGS)].sort());
@@ -677,6 +677,51 @@ test('pnpm 12.29 / 13.0.0-alpha.0 workspace settings snapshot recognises all new
   assert.deepEqual(result.fail, [], shorts(result.fail));
   assert.deepEqual(result.warn, [], shorts(result.warn));
   assert.equal(result.exitCode, 0);
+});
+
+test('pnpm 12.31 workspace shapes (unused: prune on permissions/patchedDependencies and tools.github.mirror) produce zero false positives', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+
+  assert.ok(isKnownSetting('patchedDependencies'));
+  assert.ok(isKnownSetting('permissions'));
+  assert.ok(isKnownSetting('tools'));
+  assert.ok(isRefusedSetting('tools'));
+
+  for (const spec of ['12.31.0', '13.0.0-alpha.0']) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm11-guard-v1231-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    fs.writeFileSync(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ name: 'v1231', packageManager: `pnpm@${spec}` }, null, 2)
+    );
+    fs.writeFileSync(
+      path.join(dir, 'pnpm-workspace.yaml'),
+      [
+        'packages:',
+        '  - packages/*',
+        'permissions:',
+        '  unused: prune',
+        '  rules:',
+        '    esbuild:',
+        '      build: true',
+        'patchedDependencies:',
+        '  unused: prune',
+        '  rules:',
+        '    foo@1.0.0: patches/foo@1.0.0.patch',
+        'tools:',
+        '  github:',
+        '    mirror: https://mirror.example.com/',
+        '',
+      ].join('\n')
+    );
+
+    const result = scan({ dir });
+    assert.deepEqual(result.fail, [], `${spec}: ${shorts(result.fail)}`);
+    assert.deepEqual(result.warn, [], `${spec}: ${shorts(result.warn)}`);
+    assert.equal(result.exitCode, 0);
+  }
 });
 
 test('inline env prefixes and backslash-continued workflow and Dockerfile commands resolve accurately', (t) => {

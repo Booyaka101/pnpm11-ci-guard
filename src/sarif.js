@@ -116,6 +116,11 @@ const RULE_METADATA = Object.freeze({
     defaultLevel: 'warning',
     helpUri: DOCS_V13,
   }),
+  'pnpm13-docker-global-virtual-store': Object.freeze({
+    shortDescription: 'Multi-stage Dockerfile copies node_modules from a pnpm stage where virtualStoreType defaults to global in pnpm 13',
+    defaultLevel: 'warning',
+    helpUri: DOCS_V13,
+  }),
   'live-verify-diff': Object.freeze({
     shortDescription: 'Differential result from --verify-with live pnpm binary config probe',
     defaultLevel: 'warning',

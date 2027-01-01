@@ -24,6 +24,19 @@ inputs:
       "docker-missing-ci-env,pnpm12-ssh-git-dependency".
     required: false
     default: ''
+  sarif-file:
+    description: >-
+      Optional path to write a SARIF 2.1.0 report for GitHub Code Scanning,
+      relative to the workspace. Written before exiting non-zero so
+      `if: always()` upload-sarif steps find the file on failure.
+    required: false
+    default: ''
+  verify-with:
+    description: >-
+      Optional pnpm version, "local", or binary path for a read-only
+      `pnpm config list --json` differential check.
+    required: false
+    default: ''
 
 outputs:
   fail-count:
@@ -34,6 +47,8 @@ outputs:
     description: '"true" when no findings of any severity were produced.'
   json:
     description: Full JSON report, identical to `pnpm11-ci-guard --json`.
+  sarif:
+    description: SARIF 2.1.0 JSON report, identical to `pnpm11-ci-guard --sarif`.
 
 runs:
   using: node24
