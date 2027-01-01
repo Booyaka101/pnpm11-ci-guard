@@ -44,7 +44,7 @@ const DOCS_V13 = 'https://github.com/pnpm/pnpm/releases/tag/v13.0.0-alpha.0';
  * @param {string} input.rootDir
  * @param {string|null} input.workspaceYaml absolute path, or null when there is none
  * @param {{source: string, spec: string|null}|null} input.pnpmPin
- * @returns {{findings: object[]}}
+ * @returns {{findings: object[], hasProjectLocalVirtualStore: boolean}}
  */
 function checkWorkspaceYamlSource({ file, source, pnpmPin = null }) {
   if (source === null) {

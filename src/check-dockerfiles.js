@@ -35,6 +35,8 @@ const DOCS_V13 = 'https://github.com/pnpm/pnpm/releases/tag/v13.0.0-alpha.0';
  * @param {string} input.rootDir absolute project root
  * @param {string[]} input.dockerfiles absolute paths
  * @param {boolean} input.hasWorkspaceYaml whether pnpm-workspace.yaml exists at the root
+ * @param {boolean} [input.hasBuildApproval] whether dependency build scripts are gated
+ * @param {boolean} [input.hasProjectLocalVirtualStore] whether pnpm-workspace.yaml opts out of global virtual store
  * @returns {{findings: object[], builtinCalls: {file: string, line: number, name: string, segment: string}[]}}
  */
 function checkDockerfileSource({
