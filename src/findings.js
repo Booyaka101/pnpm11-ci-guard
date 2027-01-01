@@ -23,6 +23,7 @@ const RULES = {
   PNPM13_REMOVED_ENV_COMMAND: 'pnpm13-removed-env-command',
   PNPM13_REMOVED_CLI_FLAG: 'pnpm13-removed-cli-flag',
   PNPM13_UNSCOPED_NPMRC_AUTH: 'pnpm13-unscoped-npmrc-auth',
+  PNPM13_DOCKER_GLOBAL_VIRTUAL_STORE: 'pnpm13-docker-global-virtual-store',
   LIVE_VERIFY_DIFF: 'live-verify-diff',
 };
 

@@ -25,7 +25,14 @@ test('action.yml declares runs.using node24 and dist/action.js', () => {
   assert.equal(doc.name, 'pnpm11-ci-guard');
   assert.equal(doc.inputs['root-dir'].default, '.');
   assert.equal(doc.inputs.mode.default, 'fail');
-  assert.ok(typeof doc.description === 'string' && doc.description.length > 20);
+  assert.equal(doc.inputs['sarif-file'].default, '');
+  assert.equal(doc.inputs['verify-with'].default, '');
+  assert.ok(doc.outputs.sarif, 'action.yml must declare sarif output');
+  assert.ok(
+    typeof doc.description === 'string' &&
+      doc.description.length > 20 &&
+      doc.description.length < 125
+  );
 });
 
 test('the bundle referenced by action.yml exists on disk', () => {
@@ -72,6 +79,7 @@ test('the action reports findings, sets outputs, writes a summary and exits 1', 
   assert.match(outputs, /^warn-count=7$/m);
   assert.match(outputs, /^ok=false$/m);
   assert.match(outputs, /^json<<ghadelimiter_json_\d+$/m);
+  assert.match(outputs, /^sarif<<ghadelimiter_sarif_\d+$/m);
 
   const summary = fs.readFileSync(summaryFile, 'utf8');
   assert.match(summary, /## pnpm11-ci-guard/);
@@ -231,6 +239,115 @@ test('the action survives an unwritable GITHUB_OUTPUT target', async (t) => {
 
   assert.equal(code, 0);
   assert.match(stdout, /::warning::pnpm11-ci-guard could not write GITHUB_OUTPUT/);
+});
+
+test('the action writes sarif-file and sarif output before exiting 1 on failure', async (t) => {
+  const dir = tempDir(t);
+  const outputFile = path.join(dir, 'output.txt');
+  const sarifRel = path.join('nested', 'reports', 'pnpm11.sarif');
+  const sarifAbs = path.join(dir, sarifRel);
+
+  const { code } = await runNode(BUNDLE, [], {
+    cwd: dir,
+    env: {
+      'INPUT_ROOT-DIR': path.join(ROOT, 'examples', 'broken-project'),
+      INPUT_MODE: 'fail',
+      'INPUT_SARIF-FILE': sarifRel,
+      GITHUB_OUTPUT: outputFile,
+      GITHUB_STEP_SUMMARY: path.join(dir, 'summary.md'),
+    },
+  });
+
+  assert.equal(code, 1);
+  assert.ok(fs.existsSync(sarifAbs), 'sarif-file must exist even when mode: fail exits 1');
+  const sarifDoc = JSON.parse(fs.readFileSync(sarifAbs, 'utf8'));
+  assert.equal(sarifDoc.$schema, 'https://json.schemastore.org/sarif-2.1.0.json');
+  assert.equal(sarifDoc.version, '2.1.0');
+  assert.equal(sarifDoc.runs[0].results.length, 10);
+  assert.equal(sarifDoc.runs[0].results.filter((r) => r.level === 'error').length, 3);
+
+  const outputs = fs.readFileSync(outputFile, 'utf8');
+  const match = /^sarif<<(.+)\r?\n([\s\S]*?)\r?\n\1$/m.exec(outputs);
+  assert.ok(match, 'expected multiline sarif output');
+  assert.deepEqual(JSON.parse(match[2]), sarifDoc);
+});
+
+test('the action survives an unwritable sarif-file target with a warning', async (t) => {
+  const dir = tempDir(t);
+  const { code, stdout } = await runNode(BUNDLE, [], {
+    env: {
+      'INPUT_ROOT-DIR': path.join(ROOT, 'examples', 'clean-project'),
+      'INPUT_SARIF-FILE': dir,
+      GITHUB_OUTPUT: path.join(dir, 'output.txt'),
+      GITHUB_STEP_SUMMARY: path.join(dir, 'summary.md'),
+    },
+  });
+
+  assert.equal(code, 0);
+  assert.match(stdout, /::warning::pnpm11-ci-guard could not write sarif-file/);
+});
+
+test('the action passes verify-with through to live pnpm verification', async (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'action-live' }));
+  fs.writeFileSync(path.join(dir, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n');
+
+  const stubJs = path.join(dir, 'fake-pnpm.js');
+  fs.writeFileSync(
+    stubJs,
+    [
+      'const args = process.argv.slice(2);',
+      'if (args.includes("--version")) { process.stdout.write("12.31.0\\n"); process.exit(0); }',
+      'process.stdout.write(JSON.stringify({ "virtual-store-type": "project" }) + "\\n");',
+      '',
+    ].join('\n'),
+    'utf8'
+  );
+
+  let stubBin;
+  if (process.platform === 'win32') {
+    stubBin = path.join(dir, 'fake-pnpm.cmd');
+    fs.writeFileSync(stubBin, `@echo off\r\n"${process.execPath}" "${stubJs}" %*\r\n`, 'utf8');
+  } else {
+    stubBin = path.join(dir, 'fake-pnpm.sh');
+    fs.writeFileSync(stubBin, `#!/bin/sh\nexec "${process.execPath}" "${stubJs}" "$@"\n`, 'utf8');
+    fs.chmodSync(stubBin, 0o755);
+  }
+
+  const outputFile = path.join(dir, 'output.txt');
+  const { code, stdout } = await runNode(BUNDLE, [], {
+    env: {
+      'INPUT_ROOT-DIR': dir,
+      'INPUT_VERIFY-WITH': stubBin,
+      GITHUB_OUTPUT: outputFile,
+      GITHUB_STEP_SUMMARY: path.join(dir, 'summary.md'),
+    },
+  });
+
+  assert.equal(code, 0);
+  assert.match(stdout, /=== LIVE VERIFY ===/);
+  const outputs = fs.readFileSync(outputFile, 'utf8');
+  const match = /^json<<(.+)\r?\n([\s\S]*?)\r?\n\1$/m.exec(outputs);
+  assert.ok(match, 'expected multiline json output');
+  const payload = JSON.parse(match[2]);
+  assert.equal(payload.verification.available, true);
+  assert.equal(payload.verification.status, 'matched');
+  assert.equal(payload.verification.actualVersion, '12.31.0');
+});
+
+test('the action rejects an invalid verify-with input with an ::error annotation', async (t) => {
+  const dir = tempDir(t);
+  const { code, stdout } = await runNode(BUNDLE, [], {
+    env: {
+      'INPUT_ROOT-DIR': path.join(ROOT, 'examples', 'clean-project'),
+      'INPUT_VERIFY-WITH': '12.31.0;echo',
+      GITHUB_OUTPUT: path.join(dir, 'output.txt'),
+      GITHUB_STEP_SUMMARY: path.join(dir, 'summary.md'),
+    },
+  });
+
+  assert.equal(code, 1);
+  assert.match(stdout, /^::error title=pnpm11-ci-guard::Invalid --verify-with value/m);
 });
 
 test('the committed bundle is byte-identical to a fresh build', async () => {

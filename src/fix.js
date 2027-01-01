@@ -61,6 +61,7 @@ function applyFixes(result, opts) {
   const context = {
     hasWorkspaceYaml: Boolean(result.hasWorkspaceYaml),
     hasBuildApproval: Boolean(result.hasBuildApproval),
+    hasProjectLocalVirtualStore: Boolean(result.hasProjectLocalVirtualStore),
     pnpmPin: result.pnpmPin || null,
   };
 
@@ -434,6 +435,7 @@ function rescanFileText({ file, fileKind, source, context }) {
       source,
       hasWorkspaceYaml: context.hasWorkspaceYaml,
       hasBuildApproval: context.hasBuildApproval,
+      hasProjectLocalVirtualStore: context.hasProjectLocalVirtualStore,
       pnpmPin: context.pnpmPin,
     }).findings;
   }

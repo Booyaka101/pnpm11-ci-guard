@@ -35,7 +35,7 @@ module.exports = {
 });
 
 __define("js-yaml", function (module, exports, require) {
-/*! js-yaml 5.6.1 https://github.com/nodeca/js-yaml @license MIT */
+/*! js-yaml 5.6.0 https://github.com/nodeca/js-yaml @license MIT */
 Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 //#region src/tag.ts
 /**
@@ -614,11 +614,7 @@ var timestampTag = defineScalarTag("tag:yaml.org,2002:timestamp", {
 	implicitFirstChars: [..."0123456789"],
 	resolve: resolveYamlTimestamp,
 	checkPattern: checkYamlTimestamp,
-	identify: (object) => {
-		if (!(object instanceof Date)) return false;
-		const year = object.getUTCFullYear();
-		return year >= 0 && year <= 9999;
-	},
+	identify: (object) => object instanceof Date,
 	represent: (object) => object.toISOString()
 });
 //#endregion
@@ -2279,23 +2275,15 @@ function readDoubleQuotedScalar(state, nodeIndent, props) {
 		}
 		if (ch === 92) {
 			simple = false;
-			const escapeStart = state.position;
 			const escaped = state.input.charCodeAt(++state.position);
 			if (isEol(escaped)) readFlowScalarBreak(state, nodeIndent);
 			else if (isSimpleEscape(escaped)) state.position++;
 			else {
 				let hexLength = escapedHexLen(escaped);
-				let codePoint = 0;
 				if (hexLength === 0) throwError(state, "unknown escape sequence");
 				while (hexLength-- > 0) {
 					state.position++;
-					const digit = fromHexCode(state.input.charCodeAt(state.position));
-					if (digit < 0) throwError(state, "expected hexadecimal character");
-					codePoint = codePoint * 16 + digit;
-				}
-				if (codePoint > 1114111) {
-					state.position = escapeStart;
-					throwError(state, "expected a valid Unicode code point");
+					if (fromHexCode(state.input.charCodeAt(state.position)) < 0) throwError(state, "expected hexadecimal character");
 				}
 				state.position++;
 			}
@@ -3169,7 +3157,6 @@ var C_FORBIDDEN_FIRST_LINE = /^(?:---|\.\.\.)(?=$|[ \t\n\r])/;
 var C_FORBIDDEN_CONTENT = /^(?:---|\.\.\.)(?=$|[ \t\n\r])/m;
 function canUsePlain(layout) {
 	const str = layout.node.value;
-	if (str === "" && !layout.node.tagged && layout.node.tag === layout.presenterOptions.schema.defaultScalarTag.tagName) return false;
 	if (str !== "") {
 		if (!(layout.isKey ? layout.flowOnly ? NS_PLAIN_FLOW_KEY : NS_PLAIN_BLOCK_KEY : layout.flowOnly ? NS_PLAIN_FLOW_IN : NS_PLAIN_FLOW_OUT).test(str)) return false;
 		if (layout.shiftOfFirstLine === 0 && C_FORBIDDEN_FIRST_LINE.test(str)) return false;
@@ -4276,6 +4263,7 @@ module.exports = {
   parseDockerfile,
   extractAssignedKeys,
   detectEscapeChar,
+  stripQuotes,
 };
 
 });
@@ -4353,6 +4341,7 @@ const RULES = {
   PNPM13_REMOVED_ENV_COMMAND: 'pnpm13-removed-env-command',
   PNPM13_REMOVED_CLI_FLAG: 'pnpm13-removed-cli-flag',
   PNPM13_UNSCOPED_NPMRC_AUTH: 'pnpm13-unscoped-npmrc-auth',
+  PNPM13_DOCKER_GLOBAL_VIRTUAL_STORE: 'pnpm13-docker-global-virtual-store',
   LIVE_VERIFY_DIFF: 'live-verify-diff',
 };
 
@@ -4954,16 +4943,16 @@ module.exports = {
 __define("pnpm-settings.js", function (module, exports, require) {
 'use strict';
 
-// Snapshot of the settings pnpm recognises in pnpm-workspace.yaml, read from pnpm's own
-// recognizer on 2026-12-11 against pnpm 12.29.0 / 13.0.0-alpha.0: the three key lists and
+// Snapshot of the settings pnpm recognises in pnpm-workspace.yaml, refreshed on 2026-12-25
+// against pnpm 12.31.0 / 13.0.0-alpha: the three key lists and
 // WorkspaceSettings / MachineSettings serde fields in pnpm/crates/config/src/known_settings.rs,
 // workspace_yaml/settings.rs, and workspace_yaml/machine.rs, unioned with config_types.rs and
 // the `include` key in pnpm/crates/workspace/src/include.rs. pnpm matches on camelCase, so
 // kebab-case spellings normalize via toCamelCase (pnpm warns about kebab-case separately).
 // Keys removed in pnpm 13 stay in KNOWN_SETTINGS so pnpm 12 pins still recognise them.
 
-const SNAPSHOT_DATE = '2026-12-11';
-const SNAPSHOT_PNPM_VERSION = '12.29.0 / 13.0.0-alpha.0';
+const SNAPSHOT_DATE = '2026-12-25';
+const SNAPSHOT_PNPM_VERSION = '12.31.0 / 13.0.0-alpha';
 
 const KNOWN_SETTINGS = [
   'access', 'addMissingPeerTypes', 'aggregateOutput', 'allowBuilds', 'allowNew',
@@ -5313,10 +5302,12 @@ module.exports = {
 __define("check-dockerfiles.js", function (module, exports, require) {
 'use strict';
 
+const path = require('node:path');
 const { readTextFile } = require('./walk.js');
-const { parseDockerfile, extractAssignedKeys } = require('./dockerfile-parse.js');
+const { parseDockerfile, extractAssignedKeys, stripQuotes } = require('./dockerfile-parse.js');
 const { isIgnoredNpmConfigKey, toPnpmConfigKey } = require('./npm-config.js');
 const { RULES, makeFinding, unreadableFileFinding, relPath } = require('./findings.js');
+const { isPnpm13Pin } = require('./pnpm-settings.js');
 const {
   findPnpmInvocations,
   isInstall,
@@ -5331,6 +5322,7 @@ const {
 const DOCS_V11 = 'https://pnpm.io/blog/releases/11.0';
 const DOCS_MIGRATION = 'https://pnpm.io/migration';
 const DOCS_PITFALLS = 'https://dev.classmethod.jp/en/articles/pnpm-v10-to-v11-migration-docker-ci/';
+const DOCS_V13 = 'https://github.com/pnpm/pnpm/releases/tag/v13.0.0-alpha.0';
 
 /**
  * DETECTION 1 — `ENV`/`ARG npm_config_*` in a Dockerfile (silently ignored by pnpm v11).
@@ -5352,6 +5344,7 @@ function checkDockerfileSource({
   source,
   hasWorkspaceYaml,
   hasBuildApproval,
+  hasProjectLocalVirtualStore = false,
   pnpmPin = null,
 }) {
   const findings = [];
@@ -5494,6 +5487,16 @@ function checkDockerfileSource({
     );
   }
 
+  // ---- DETECTION 8 (pnpm 13 multi-stage global virtual store) ------------
+  findings.push(
+    ...checkMultiStageGlobalVirtualStore({
+      file,
+      instructions,
+      hasProjectLocalVirtualStore,
+      pnpmPin,
+    })
+  );
+
   // ---- DETECTION 4 -------------------------------------------------------
   if (!hasWorkspaceYaml || !installInstruction) return { findings, builtinCalls };
 
@@ -5526,6 +5529,7 @@ function checkDockerfiles({
   dockerfiles,
   hasWorkspaceYaml,
   hasBuildApproval,
+  hasProjectLocalVirtualStore = false,
   pnpmPin = null,
 }) {
   const findings = [];
@@ -5539,6 +5543,7 @@ function checkDockerfiles({
       source,
       hasWorkspaceYaml,
       hasBuildApproval,
+      hasProjectLocalVirtualStore,
       pnpmPin,
     });
     findings.push(...checked.findings);
@@ -5596,15 +5601,251 @@ function copiesWorkspaceYaml(instructions, beforeLine = Infinity) {
   return false;
 }
 
+function parseCopyArgs(instruction) {
+  const raw = instruction.text.replace(/^[A-Za-z]+\s*/, '').trim();
+  const flags = [];
+  let rest = raw;
+
+  while (rest.startsWith('--')) {
+    const spaceIdx = rest.search(/\s/);
+    if (spaceIdx === -1) {
+      flags.push(rest);
+      rest = '';
+      break;
+    }
+    flags.push(rest.slice(0, spaceIdx));
+    rest = rest.slice(spaceIdx).trimStart();
+  }
+
+  let args;
+  if (rest.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(rest);
+      args = Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      args = [];
+    }
+  } else {
+    args = rest
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(stripQuotes);
+  }
+
+  if (args.length < 2) return { flags, sources: [], dest: null };
+  return { flags, sources: args.slice(0, -1), dest: args[args.length - 1] };
+}
+
 function copiesWholeContext(instruction) {
-  const args = instruction.text
+  const { sources } = parseCopyArgs(instruction);
+  return sources.some((s) => s === '.' || s === './' || s === '*' || s === './*');
+}
+
+function resolveDockerPath(rawPath, baseDir) {
+  const cleaned = stripQuotes(rawPath).trim();
+  if (!cleaned) return '';
+  return path.posix.resolve(baseDir || '/', cleaned);
+}
+
+function parseFromInstruction(instruction, index, earlierStages) {
+  const tokens = instruction.text
     .replace(/^[A-Za-z]+\s*/, '')
     .split(/\s+/)
-    .filter((a) => a && !a.startsWith('--'));
-  if (args.length < 2) return false;
-  // Everything except the last arg is a source path.
-  const sources = args.slice(0, -1).map((s) => s.replace(/^["']|["']$/g, ''));
-  return sources.some((s) => s === '.' || s === './' || s === '*' || s === './*');
+    .filter((tok) => tok && !tok.startsWith('--'));
+  const image = tokens[0] ? stripQuotes(tokens[0]) : '';
+  const hasAs = tokens.length >= 3 && tokens[1].toLowerCase() === 'as';
+  const alias = hasAs ? stripQuotes(tokens[2]) : null;
+  const parent = image
+    ? earlierStages.find((stage) => stage.name !== null && stage.name === image.toLowerCase()) || null
+    : null;
+
+  return {
+    index,
+    name: alias ? alias.toLowerCase() : null,
+    workdir: parent ? parent.workdir : '/',
+    layout: parent ? { ...parent.layout } : { virtualStoreType: null, nodeLinker: null, symlink: null },
+    hasNonSelfContainedInstall: parent ? parent.hasNonSelfContainedInstall : false,
+    deployTargets: parent ? parent.deployTargets.slice() : [],
+  };
+}
+
+function applyStageLayoutEnv(layout, text) {
+  const re =
+    /(?:^|\s)(pnpm_config_(?:virtual_store_type|node_linker|symlink))(?:\s*=\s*("[^"]*"|'[^']*'|\S*)|\s+("[^"]*"|'[^']*'|[^\s=]+))/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const key = m[1].toLowerCase();
+    const rawValue = m[2] !== undefined ? m[2] : m[3];
+    const value = stripQuotes(rawValue || '').trim().toLowerCase();
+    if (key === 'pnpm_config_virtual_store_type') layout.virtualStoreType = value;
+    else if (key === 'pnpm_config_node_linker') layout.nodeLinker = value;
+    else if (key === 'pnpm_config_symlink') layout.symlink = value;
+  }
+}
+
+function isSelfContainedLayout(layout) {
+  return (
+    layout.virtualStoreType === 'project' ||
+    layout.nodeLinker === 'hoisted' ||
+    layout.symlink === 'false'
+  );
+}
+
+function invocationIsSelfContained(invocation, stageLayout) {
+  const effective = { ...stageLayout };
+  const segment = String(invocation.segment || '');
+  const beforeArgs = segment.split(/\s+--\s+/)[0];
+
+  // Apply only leading inline env assignments before the pnpm command.
+  const leadTokens = beforeArgs.trim().split(/\s+/).filter(Boolean);
+  let i = 0;
+  while (i < leadTokens.length && leadTokens[i].startsWith('--mount')) i += 1;
+  while (i < leadTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(leadTokens[i])) {
+    applyStageLayoutEnv(effective, leadTokens[i]);
+    i += 1;
+  }
+  if (leadTokens[i] === 'env') {
+    i += 1;
+    while (i < leadTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(leadTokens[i])) {
+      applyStageLayoutEnv(effective, leadTokens[i]);
+      i += 1;
+    }
+  }
+
+  const vstMatch = /(?:^|\s)--(?:config\.)?(?:virtual[-_]store[-_]type|virtualStoreType)(?:=|\s+)["']?([A-Za-z]+)["']?(?=$|\s)/gi;
+  let m;
+  while ((m = vstMatch.exec(beforeArgs)) !== null) {
+    effective.virtualStoreType = m[1].toLowerCase();
+  }
+  const linkerMatch = /(?:^|\s)--(?:config\.)?(?:node[-_]linker|nodeLinker)(?:=|\s+)["']?([A-Za-z]+)["']?(?=$|\s)/gi;
+  while ((m = linkerMatch.exec(beforeArgs)) !== null) {
+    effective.nodeLinker = m[1].toLowerCase();
+  }
+  const symlinkMatch = /(?:^|\s)(?:--(?:config\.)?symlink(?:=|\s+)["']?(true|false)["']?|(--no-symlink))(?=$|\s)/gi;
+  while ((m = symlinkMatch.exec(beforeArgs)) !== null) {
+    effective.symlink = m[2] ? 'false' : m[1].toLowerCase();
+  }
+
+  return isSelfContainedLayout(effective);
+}
+
+function findReferencedStage(fromRef, earlierStages) {
+  const lower = fromRef.toLowerCase();
+  const byName = earlierStages.find((stage) => stage.name === lower);
+  if (byName) return byName;
+  if (/^\d+$/.test(lower)) {
+    const idx = Number(lower);
+    return earlierStages.find((stage) => stage.index === idx) || null;
+  }
+  return null;
+}
+
+function isCopiedFromDeployTarget(resolvedSrc, deployTargets) {
+  return deployTargets.some(
+    (target) => target && (resolvedSrc === target || resolvedSrc.startsWith(`${target}/`))
+  );
+}
+
+function copiesNodeModules(sources, builderStage) {
+  for (const src of sources) {
+    const normalized = src.replace(/\\/g, '/');
+    if (!/(?:^|\/)node_modules(?:\/|$)/.test(normalized)) continue;
+    const resolved = resolveDockerPath(normalized, '/');
+    if (isCopiedFromDeployTarget(resolved, builderStage.deployTargets)) continue;
+    return true;
+  }
+  return false;
+}
+
+function checkMultiStageGlobalVirtualStore({
+  file,
+  instructions,
+  hasProjectLocalVirtualStore,
+  pnpmPin,
+}) {
+  if (hasProjectLocalVirtualStore) return [];
+
+  const stages = [];
+  const findings = [];
+  let currentStage = null;
+  const isV13 = isPnpm13Pin(pnpmPin);
+
+  for (const instruction of instructions) {
+    if (instruction.keyword === 'FROM') {
+      currentStage = parseFromInstruction(instruction, stages.length, stages);
+      stages.push(currentStage);
+      continue;
+    }
+
+    if (!currentStage) continue;
+
+    if (instruction.keyword === 'WORKDIR') {
+      const target = instruction.text.replace(/^[A-Za-z]+\s*/, '').trim();
+      if (target) currentStage.workdir = resolveDockerPath(target, currentStage.workdir);
+      continue;
+    }
+
+    if (instruction.keyword === 'ENV' || instruction.keyword === 'ARG') {
+      applyStageLayoutEnv(currentStage.layout, instruction.text.replace(/^[A-Za-z]+\s*/, ''));
+      continue;
+    }
+
+    if (instruction.keyword === 'RUN') {
+      const shell = instruction.text.replace(/^[A-Za-z]+\s*/, '');
+      for (const invocation of findPnpmInvocations(shell)) {
+        if (isInstall(invocation) && !invocationIsSelfContained(invocation, currentStage.layout)) {
+          currentStage.hasNonSelfContainedInstall = true;
+        }
+        if (invocation.subcommand === 'deploy' && invocation.args.length > 0) {
+          const target = resolveDockerPath(
+            invocation.args[invocation.args.length - 1],
+            currentStage.workdir
+          );
+          if (target) currentStage.deployTargets.push(target);
+        }
+      }
+      continue;
+    }
+
+    if (instruction.keyword === 'COPY') {
+      const { flags, sources } = parseCopyArgs(instruction);
+      const fromFlag = flags.find((flag) => flag.toLowerCase().startsWith('--from='));
+      if (!fromFlag || sources.length === 0) continue;
+
+      const fromRef = stripQuotes(fromFlag.slice('--from='.length));
+      if (!fromRef) continue;
+
+      const earlierStages = stages.slice(0, currentStage.index);
+      const builderStage = findReferencedStage(fromRef, earlierStages);
+      if (!builderStage || !builderStage.hasNonSelfContainedInstall) continue;
+      if (!copiesNodeModules(sources, builderStage)) continue;
+
+      const severity = isV13 ? 'fail' : 'warn';
+      const line = instruction.startLine;
+      const message = isV13
+        ? `FAIL: ${file}:${line}: COPY --from=${fromRef} copies node_modules from a pnpm 13 stage where virtualStoreType defaults to global, leaving broken symlinks in the runtime image. Set \`virtualStoreType: project\` in pnpm-workspace.yaml, add \`ENV pnpm_config_virtual_store_type=project\`, or use \`pnpm deploy\`.`
+        : `WARN: ${file}:${line}: COPY --from=${fromRef} copies node_modules from a pnpm stage where pnpm 13 defaults virtualStoreType to global, leaving broken symlinks in the runtime image. Set \`virtualStoreType: project\` in pnpm-workspace.yaml, add \`ENV pnpm_config_virtual_store_type=project\`, or use \`pnpm deploy\` before upgrading to pnpm 13.`;
+
+      findings.push(
+        makeFinding({
+          severity,
+          rule: RULES.PNPM13_DOCKER_GLOBAL_VIRTUAL_STORE,
+          file,
+          line,
+          key: 'virtualStoreType',
+          context: `COPY --from=${fromRef}`,
+          message,
+          short: isV13
+            ? `${file}:${line}: COPY --from=${fromRef} copies node_modules under pnpm 13 global virtual store (use \`virtualStoreType: project\` or \`pnpm deploy\`)`
+            : `${file}:${line}: COPY --from=${fromRef} copies node_modules — breaks in pnpm 13 global virtual store (use \`virtualStoreType: project\` or \`pnpm deploy\`)`,
+          fix: 'Set `virtualStoreType: project` in `pnpm-workspace.yaml`, add `ENV pnpm_config_virtual_store_type=project` before `pnpm install`, or copy the output of `pnpm deploy`',
+          docs: DOCS_V13,
+        })
+      );
+    }
+  }
+
+  return findings;
 }
 
 module.exports = { checkDockerfiles, checkDockerfileSource, copiesWorkspaceYaml, setsCiEnv };
@@ -6472,20 +6713,25 @@ const DOCS_V13 = 'https://github.com/pnpm/pnpm/releases/tag/v13.0.0-alpha.0';
  * @returns {{findings: object[]}}
  */
 function checkWorkspaceYamlSource({ file, source, pnpmPin = null }) {
-  if (source === null) return { findings: [unreadableFileFinding(file)] };
+  if (source === null) {
+    return { findings: [unreadableFileFinding(file)], hasProjectLocalVirtualStore: false };
+  }
 
   let doc;
   try {
     doc = yaml.load(source);
   } catch (err) {
-    return { findings: [invalidYamlFinding(file, err)] };
+    return { findings: [invalidYamlFinding(file, err)], hasProjectLocalVirtualStore: false };
   }
 
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { findings: [] };
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return { findings: [], hasProjectLocalVirtualStore: false };
+  }
 
   const lines = source.split(/\r?\n/);
   const findings = [];
   const v13Pin = isPnpm13Pin(pnpmPin);
+  const hasProjectLocalVirtualStore = detectsProjectLocalVirtualStore(doc);
 
   for (const [key, value] of Object.entries(doc)) {
     if (key === SCHEMA_KEY) continue;
@@ -6539,15 +6785,40 @@ function checkWorkspaceYamlSource({ file, source, pnpmPin = null }) {
     findings.push(unknownSettingFinding({ file, lines, key, pnpmPin }));
   }
 
-  return { findings };
+  return { findings, hasProjectLocalVirtualStore };
 }
 
 function checkWorkspaceYaml({ rootDir, workspaceYaml, pnpmPin }) {
-  if (!workspaceYaml) return { findings: [] };
+  if (!workspaceYaml) return { findings: [], hasProjectLocalVirtualStore: false };
 
   const file = relPath(rootDir, workspaceYaml);
   const source = readTextFile(workspaceYaml);
   return checkWorkspaceYamlSource({ file, source, pnpmPin });
+}
+
+/**
+ * True when pnpm-workspace.yaml explicitly opts into a project-local or non-symlinked
+ * node_modules layout that survives multi-stage Docker COPY in pnpm 13.
+ * Deprecated/removed `enableGlobalVirtualStore: false` is intentionally NOT exempted.
+ */
+function detectsProjectLocalVirtualStore(doc) {
+  for (const [key, value] of Object.entries(doc)) {
+    const camel = toCamelCase(key);
+    if (camel === 'virtualStoreType' && typeof value === 'string') {
+      if (value.trim().toLowerCase() === 'project') return true;
+    } else if (camel === 'nodeLinker') {
+      const linker =
+        typeof value === 'string'
+          ? value
+          : isPlainObject(value) && typeof value.type === 'string'
+            ? value.type
+            : '';
+      if (linker.trim().toLowerCase() === 'hoisted') return true;
+    } else if (camel === 'symlink' && value === false) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isPlainObject(value) {
@@ -7690,6 +7961,11 @@ const RULE_METADATA = Object.freeze({
     defaultLevel: 'warning',
     helpUri: DOCS_V13,
   }),
+  'pnpm13-docker-global-virtual-store': Object.freeze({
+    shortDescription: 'Multi-stage Dockerfile copies node_modules from a pnpm stage where virtualStoreType defaults to global in pnpm 13',
+    defaultLevel: 'warning',
+    helpUri: DOCS_V13,
+  }),
   'live-verify-diff': Object.freeze({
     shortDescription: 'Differential result from --verify-with live pnpm binary config probe',
     defaultLevel: 'warning',
@@ -8060,6 +8336,7 @@ function applyFixes(result, opts) {
   const context = {
     hasWorkspaceYaml: Boolean(result.hasWorkspaceYaml),
     hasBuildApproval: Boolean(result.hasBuildApproval),
+    hasProjectLocalVirtualStore: Boolean(result.hasProjectLocalVirtualStore),
     pnpmPin: result.pnpmPin || null,
   };
 
@@ -8433,6 +8710,7 @@ function rescanFileText({ file, fileKind, source, context }) {
       source,
       hasWorkspaceYaml: context.hasWorkspaceYaml,
       hasBuildApproval: context.hasBuildApproval,
+      hasProjectLocalVirtualStore: context.hasProjectLocalVirtualStore,
       pnpmPin: context.pnpmPin,
     }).findings;
   }
@@ -9458,22 +9736,25 @@ function scan(options = {}) {
   const hasBuildApproval =
     pkgResult.buildApprovalConfig || workspaceGatesBuildScripts(rootDir);
 
+  const workspaceResult = checkWorkspaceYaml({
+    rootDir,
+    workspaceYaml,
+    pnpmPin: pkgResult.pnpmPin,
+  });
+  const hasProjectLocalVirtualStore = Boolean(workspaceResult.hasProjectLocalVirtualStore);
+
   const dockerResult = checkDockerfiles({
     rootDir,
     dockerfiles,
     hasWorkspaceYaml,
     hasBuildApproval,
+    hasProjectLocalVirtualStore,
     pnpmPin: pkgResult.pnpmPin,
   });
   const workflowResult = checkWorkflows({
     rootDir,
     workflows,
     actions,
-    pnpmPin: pkgResult.pnpmPin,
-  });
-  const workspaceResult = checkWorkspaceYaml({
-    rootDir,
-    workspaceYaml,
     pnpmPin: pkgResult.pnpmPin,
   });
   const npmrcResult = checkNpmrc({
@@ -9536,6 +9817,7 @@ function scan(options = {}) {
     suppressed,
     hasWorkspaceYaml,
     hasBuildApproval,
+    hasProjectLocalVirtualStore,
     pnpmPin: pkgResult.pnpmPin,
     scanned,
     fail,
@@ -9723,9 +10005,16 @@ __define("action-main.js", function (module, exports, require) {
 
 const fs = require('node:fs');
 const os = require('node:os');
+const path = require('node:path');
 
 const { scan, ScanError } = require('./index.js');
-const { formatText, formatJson, formatAnnotations, formatMarkdown } = require('./report.js');
+const {
+  formatText,
+  formatJson,
+  formatSarif,
+  formatAnnotations,
+  formatMarkdown,
+} = require('./report.js');
 
 function getInput(name, fallback) {
   const key = `INPUT_${name.replace(/ /g, '_').toUpperCase()}`;
@@ -9735,19 +10024,26 @@ function getInput(name, fallback) {
   return trimmed === '' ? fallback : trimmed;
 }
 
+/** Write or append a file, emitting a workflow warning rather than crashing on I/O failure. */
+function writeTargetFile(target, content, label, { append = false, mkdir = false } = {}) {
+  try {
+    if (mkdir) fs.mkdirSync(path.dirname(target), { recursive: true });
+    if (append) fs.appendFileSync(target, content, 'utf8');
+    else fs.writeFileSync(target, content, 'utf8');
+    return true;
+  } catch (err) {
+    process.stdout.write(
+      `::warning::pnpm11-ci-guard could not write ${label}: ${(err && err.message) || err}\n`
+    );
+    return false;
+  }
+}
+
 /** Append to a GitHub file command target (GITHUB_OUTPUT / GITHUB_STEP_SUMMARY). */
 function appendToFileCommand(envVar, content) {
   const target = process.env[envVar];
   if (!target) return false;
-  try {
-    fs.appendFileSync(target, content, 'utf8');
-    return true;
-  } catch (err) {
-    process.stdout.write(
-      `::warning::pnpm11-ci-guard could not write ${envVar}: ${(err && err.message) || err}\n`
-    );
-    return false;
-  }
+  return writeTargetFile(target, content, envVar, { append: true });
 }
 
 function setOutput(name, value) {
@@ -9760,14 +10056,21 @@ function setOutput(name, value) {
   }
 }
 
+function writeSarifFile(sarifFile, content) {
+  const target = path.resolve(sarifFile);
+  return writeTargetFile(target, content, `sarif-file ${target}`, { mkdir: true });
+}
+
 function run() {
   const rootDir = getInput('root-dir', '.');
   const mode = getInput('mode', 'fail');
   const ignore = getInput('ignore', '');
+  const sarifFile = getInput('sarif-file', '');
+  const verifyWith = getInput('verify-with', '');
 
   let result;
   try {
-    result = scan({ dir: rootDir, mode, ignore });
+    result = scan({ dir: rootDir, mode, ignore, verifyWith });
   } catch (err) {
     const message = err instanceof ScanError ? err.message : `unexpected error: ${(err && err.message) || err}`;
     process.stdout.write(`::error title=pnpm11-ci-guard::${message.replace(/\r?\n/g, ' ')}\n`);
@@ -9783,10 +10086,16 @@ function run() {
 
   appendToFileCommand('GITHUB_STEP_SUMMARY', `${formatMarkdown(result)}${os.EOL}`);
 
+  const sarif = formatSarif(result);
+  if (sarifFile) {
+    writeSarifFile(sarifFile, `${sarif}\n`);
+  }
+
   setOutput('fail-count', result.fail.length);
   setOutput('warn-count', result.warn.length);
   setOutput('ok', String(result.ok));
   setOutput('json', formatJson(result));
+  setOutput('sarif', sarif);
 
   process.exitCode = result.exitCode;
 }

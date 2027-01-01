@@ -47,20 +47,25 @@ const DOCS_V13 = 'https://github.com/pnpm/pnpm/releases/tag/v13.0.0-alpha.0';
  * @returns {{findings: object[]}}
  */
 function checkWorkspaceYamlSource({ file, source, pnpmPin = null }) {
-  if (source === null) return { findings: [unreadableFileFinding(file)] };
+  if (source === null) {
+    return { findings: [unreadableFileFinding(file)], hasProjectLocalVirtualStore: false };
+  }
 
   let doc;
   try {
     doc = yaml.load(source);
   } catch (err) {
-    return { findings: [invalidYamlFinding(file, err)] };
+    return { findings: [invalidYamlFinding(file, err)], hasProjectLocalVirtualStore: false };
   }
 
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { findings: [] };
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return { findings: [], hasProjectLocalVirtualStore: false };
+  }
 
   const lines = source.split(/\r?\n/);
   const findings = [];
   const v13Pin = isPnpm13Pin(pnpmPin);
+  const hasProjectLocalVirtualStore = detectsProjectLocalVirtualStore(doc);
 
   for (const [key, value] of Object.entries(doc)) {
     if (key === SCHEMA_KEY) continue;
@@ -114,15 +119,40 @@ function checkWorkspaceYamlSource({ file, source, pnpmPin = null }) {
     findings.push(unknownSettingFinding({ file, lines, key, pnpmPin }));
   }
 
-  return { findings };
+  return { findings, hasProjectLocalVirtualStore };
 }
 
 function checkWorkspaceYaml({ rootDir, workspaceYaml, pnpmPin }) {
-  if (!workspaceYaml) return { findings: [] };
+  if (!workspaceYaml) return { findings: [], hasProjectLocalVirtualStore: false };
 
   const file = relPath(rootDir, workspaceYaml);
   const source = readTextFile(workspaceYaml);
   return checkWorkspaceYamlSource({ file, source, pnpmPin });
+}
+
+/**
+ * True when pnpm-workspace.yaml explicitly opts into a project-local or non-symlinked
+ * node_modules layout that survives multi-stage Docker COPY in pnpm 13.
+ * Deprecated/removed `enableGlobalVirtualStore: false` is intentionally NOT exempted.
+ */
+function detectsProjectLocalVirtualStore(doc) {
+  for (const [key, value] of Object.entries(doc)) {
+    const camel = toCamelCase(key);
+    if (camel === 'virtualStoreType' && typeof value === 'string') {
+      if (value.trim().toLowerCase() === 'project') return true;
+    } else if (camel === 'nodeLinker') {
+      const linker =
+        typeof value === 'string'
+          ? value
+          : isPlainObject(value) && typeof value.type === 'string'
+            ? value.type
+            : '';
+      if (linker.trim().toLowerCase() === 'hoisted') return true;
+    } else if (camel === 'symlink' && value === false) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isPlainObject(value) {

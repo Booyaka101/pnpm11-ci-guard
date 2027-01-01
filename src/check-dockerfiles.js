@@ -1,9 +1,11 @@
 'use strict';
 
+const path = require('node:path');
 const { readTextFile } = require('./walk.js');
-const { parseDockerfile, extractAssignedKeys } = require('./dockerfile-parse.js');
+const { parseDockerfile, extractAssignedKeys, stripQuotes } = require('./dockerfile-parse.js');
 const { isIgnoredNpmConfigKey, toPnpmConfigKey } = require('./npm-config.js');
 const { RULES, makeFinding, unreadableFileFinding, relPath } = require('./findings.js');
+const { isPnpm13Pin } = require('./pnpm-settings.js');
 const {
   findPnpmInvocations,
   isInstall,
@@ -18,6 +20,7 @@ const {
 const DOCS_V11 = 'https://pnpm.io/blog/releases/11.0';
 const DOCS_MIGRATION = 'https://pnpm.io/migration';
 const DOCS_PITFALLS = 'https://dev.classmethod.jp/en/articles/pnpm-v10-to-v11-migration-docker-ci/';
+const DOCS_V13 = 'https://github.com/pnpm/pnpm/releases/tag/v13.0.0-alpha.0';
 
 /**
  * DETECTION 1 — `ENV`/`ARG npm_config_*` in a Dockerfile (silently ignored by pnpm v11).
@@ -39,6 +42,7 @@ function checkDockerfileSource({
   source,
   hasWorkspaceYaml,
   hasBuildApproval,
+  hasProjectLocalVirtualStore = false,
   pnpmPin = null,
 }) {
   const findings = [];
@@ -181,6 +185,16 @@ function checkDockerfileSource({
     );
   }
 
+  // ---- DETECTION 8 (pnpm 13 multi-stage global virtual store) ------------
+  findings.push(
+    ...checkMultiStageGlobalVirtualStore({
+      file,
+      instructions,
+      hasProjectLocalVirtualStore,
+      pnpmPin,
+    })
+  );
+
   // ---- DETECTION 4 -------------------------------------------------------
   if (!hasWorkspaceYaml || !installInstruction) return { findings, builtinCalls };
 
@@ -213,6 +227,7 @@ function checkDockerfiles({
   dockerfiles,
   hasWorkspaceYaml,
   hasBuildApproval,
+  hasProjectLocalVirtualStore = false,
   pnpmPin = null,
 }) {
   const findings = [];
@@ -226,6 +241,7 @@ function checkDockerfiles({
       source,
       hasWorkspaceYaml,
       hasBuildApproval,
+      hasProjectLocalVirtualStore,
       pnpmPin,
     });
     findings.push(...checked.findings);
@@ -283,15 +299,251 @@ function copiesWorkspaceYaml(instructions, beforeLine = Infinity) {
   return false;
 }
 
+function parseCopyArgs(instruction) {
+  const raw = instruction.text.replace(/^[A-Za-z]+\s*/, '').trim();
+  const flags = [];
+  let rest = raw;
+
+  while (rest.startsWith('--')) {
+    const spaceIdx = rest.search(/\s/);
+    if (spaceIdx === -1) {
+      flags.push(rest);
+      rest = '';
+      break;
+    }
+    flags.push(rest.slice(0, spaceIdx));
+    rest = rest.slice(spaceIdx).trimStart();
+  }
+
+  let args;
+  if (rest.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(rest);
+      args = Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      args = [];
+    }
+  } else {
+    args = rest
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(stripQuotes);
+  }
+
+  if (args.length < 2) return { flags, sources: [], dest: null };
+  return { flags, sources: args.slice(0, -1), dest: args[args.length - 1] };
+}
+
 function copiesWholeContext(instruction) {
-  const args = instruction.text
+  const { sources } = parseCopyArgs(instruction);
+  return sources.some((s) => s === '.' || s === './' || s === '*' || s === './*');
+}
+
+function resolveDockerPath(rawPath, baseDir) {
+  const cleaned = stripQuotes(rawPath).trim();
+  if (!cleaned) return '';
+  return path.posix.resolve(baseDir || '/', cleaned);
+}
+
+function parseFromInstruction(instruction, index, earlierStages) {
+  const tokens = instruction.text
     .replace(/^[A-Za-z]+\s*/, '')
     .split(/\s+/)
-    .filter((a) => a && !a.startsWith('--'));
-  if (args.length < 2) return false;
-  // Everything except the last arg is a source path.
-  const sources = args.slice(0, -1).map((s) => s.replace(/^["']|["']$/g, ''));
-  return sources.some((s) => s === '.' || s === './' || s === '*' || s === './*');
+    .filter((tok) => tok && !tok.startsWith('--'));
+  const image = tokens[0] ? stripQuotes(tokens[0]) : '';
+  const hasAs = tokens.length >= 3 && tokens[1].toLowerCase() === 'as';
+  const alias = hasAs ? stripQuotes(tokens[2]) : null;
+  const parent = image
+    ? earlierStages.find((stage) => stage.name !== null && stage.name === image.toLowerCase()) || null
+    : null;
+
+  return {
+    index,
+    name: alias ? alias.toLowerCase() : null,
+    workdir: parent ? parent.workdir : '/',
+    layout: parent ? { ...parent.layout } : { virtualStoreType: null, nodeLinker: null, symlink: null },
+    hasNonSelfContainedInstall: parent ? parent.hasNonSelfContainedInstall : false,
+    deployTargets: parent ? parent.deployTargets.slice() : [],
+  };
+}
+
+function applyStageLayoutEnv(layout, text) {
+  const re =
+    /(?:^|\s)(pnpm_config_(?:virtual_store_type|node_linker|symlink))(?:\s*=\s*("[^"]*"|'[^']*'|\S*)|\s+("[^"]*"|'[^']*'|[^\s=]+))/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const key = m[1].toLowerCase();
+    const rawValue = m[2] !== undefined ? m[2] : m[3];
+    const value = stripQuotes(rawValue || '').trim().toLowerCase();
+    if (key === 'pnpm_config_virtual_store_type') layout.virtualStoreType = value;
+    else if (key === 'pnpm_config_node_linker') layout.nodeLinker = value;
+    else if (key === 'pnpm_config_symlink') layout.symlink = value;
+  }
+}
+
+function isSelfContainedLayout(layout) {
+  return (
+    layout.virtualStoreType === 'project' ||
+    layout.nodeLinker === 'hoisted' ||
+    layout.symlink === 'false'
+  );
+}
+
+function invocationIsSelfContained(invocation, stageLayout) {
+  const effective = { ...stageLayout };
+  const segment = String(invocation.segment || '');
+  const beforeArgs = segment.split(/\s+--\s+/)[0];
+
+  // Apply only leading inline env assignments before the pnpm command.
+  const leadTokens = beforeArgs.trim().split(/\s+/).filter(Boolean);
+  let i = 0;
+  while (i < leadTokens.length && leadTokens[i].startsWith('--mount')) i += 1;
+  while (i < leadTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(leadTokens[i])) {
+    applyStageLayoutEnv(effective, leadTokens[i]);
+    i += 1;
+  }
+  if (leadTokens[i] === 'env') {
+    i += 1;
+    while (i < leadTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(leadTokens[i])) {
+      applyStageLayoutEnv(effective, leadTokens[i]);
+      i += 1;
+    }
+  }
+
+  const vstMatch = /(?:^|\s)--(?:config\.)?(?:virtual[-_]store[-_]type|virtualStoreType)(?:=|\s+)["']?([A-Za-z]+)["']?(?=$|\s)/gi;
+  let m;
+  while ((m = vstMatch.exec(beforeArgs)) !== null) {
+    effective.virtualStoreType = m[1].toLowerCase();
+  }
+  const linkerMatch = /(?:^|\s)--(?:config\.)?(?:node[-_]linker|nodeLinker)(?:=|\s+)["']?([A-Za-z]+)["']?(?=$|\s)/gi;
+  while ((m = linkerMatch.exec(beforeArgs)) !== null) {
+    effective.nodeLinker = m[1].toLowerCase();
+  }
+  const symlinkMatch = /(?:^|\s)(?:--(?:config\.)?symlink(?:=|\s+)["']?(true|false)["']?|(--no-symlink))(?=$|\s)/gi;
+  while ((m = symlinkMatch.exec(beforeArgs)) !== null) {
+    effective.symlink = m[2] ? 'false' : m[1].toLowerCase();
+  }
+
+  return isSelfContainedLayout(effective);
+}
+
+function findReferencedStage(fromRef, earlierStages) {
+  const lower = fromRef.toLowerCase();
+  const byName = earlierStages.find((stage) => stage.name === lower);
+  if (byName) return byName;
+  if (/^\d+$/.test(lower)) {
+    const idx = Number(lower);
+    return earlierStages.find((stage) => stage.index === idx) || null;
+  }
+  return null;
+}
+
+function isCopiedFromDeployTarget(resolvedSrc, deployTargets) {
+  return deployTargets.some(
+    (target) => target && (resolvedSrc === target || resolvedSrc.startsWith(`${target}/`))
+  );
+}
+
+function copiesNodeModules(sources, builderStage) {
+  for (const src of sources) {
+    const normalized = src.replace(/\\/g, '/');
+    if (!/(?:^|\/)node_modules(?:\/|$)/.test(normalized)) continue;
+    const resolved = resolveDockerPath(normalized, '/');
+    if (isCopiedFromDeployTarget(resolved, builderStage.deployTargets)) continue;
+    return true;
+  }
+  return false;
+}
+
+function checkMultiStageGlobalVirtualStore({
+  file,
+  instructions,
+  hasProjectLocalVirtualStore,
+  pnpmPin,
+}) {
+  if (hasProjectLocalVirtualStore) return [];
+
+  const stages = [];
+  const findings = [];
+  let currentStage = null;
+  const isV13 = isPnpm13Pin(pnpmPin);
+
+  for (const instruction of instructions) {
+    if (instruction.keyword === 'FROM') {
+      currentStage = parseFromInstruction(instruction, stages.length, stages);
+      stages.push(currentStage);
+      continue;
+    }
+
+    if (!currentStage) continue;
+
+    if (instruction.keyword === 'WORKDIR') {
+      const target = instruction.text.replace(/^[A-Za-z]+\s*/, '').trim();
+      if (target) currentStage.workdir = resolveDockerPath(target, currentStage.workdir);
+      continue;
+    }
+
+    if (instruction.keyword === 'ENV' || instruction.keyword === 'ARG') {
+      applyStageLayoutEnv(currentStage.layout, instruction.text.replace(/^[A-Za-z]+\s*/, ''));
+      continue;
+    }
+
+    if (instruction.keyword === 'RUN') {
+      const shell = instruction.text.replace(/^[A-Za-z]+\s*/, '');
+      for (const invocation of findPnpmInvocations(shell)) {
+        if (isInstall(invocation) && !invocationIsSelfContained(invocation, currentStage.layout)) {
+          currentStage.hasNonSelfContainedInstall = true;
+        }
+        if (invocation.subcommand === 'deploy' && invocation.args.length > 0) {
+          const target = resolveDockerPath(
+            invocation.args[invocation.args.length - 1],
+            currentStage.workdir
+          );
+          if (target) currentStage.deployTargets.push(target);
+        }
+      }
+      continue;
+    }
+
+    if (instruction.keyword === 'COPY') {
+      const { flags, sources } = parseCopyArgs(instruction);
+      const fromFlag = flags.find((flag) => flag.toLowerCase().startsWith('--from='));
+      if (!fromFlag || sources.length === 0) continue;
+
+      const fromRef = stripQuotes(fromFlag.slice('--from='.length));
+      if (!fromRef) continue;
+
+      const earlierStages = stages.slice(0, currentStage.index);
+      const builderStage = findReferencedStage(fromRef, earlierStages);
+      if (!builderStage || !builderStage.hasNonSelfContainedInstall) continue;
+      if (!copiesNodeModules(sources, builderStage)) continue;
+
+      const severity = isV13 ? 'fail' : 'warn';
+      const line = instruction.startLine;
+      const message = isV13
+        ? `FAIL: ${file}:${line}: COPY --from=${fromRef} copies node_modules from a pnpm 13 stage where virtualStoreType defaults to global, leaving broken symlinks in the runtime image. Set \`virtualStoreType: project\` in pnpm-workspace.yaml, add \`ENV pnpm_config_virtual_store_type=project\`, or use \`pnpm deploy\`.`
+        : `WARN: ${file}:${line}: COPY --from=${fromRef} copies node_modules from a pnpm stage where pnpm 13 defaults virtualStoreType to global, leaving broken symlinks in the runtime image. Set \`virtualStoreType: project\` in pnpm-workspace.yaml, add \`ENV pnpm_config_virtual_store_type=project\`, or use \`pnpm deploy\` before upgrading to pnpm 13.`;
+
+      findings.push(
+        makeFinding({
+          severity,
+          rule: RULES.PNPM13_DOCKER_GLOBAL_VIRTUAL_STORE,
+          file,
+          line,
+          key: 'virtualStoreType',
+          context: `COPY --from=${fromRef}`,
+          message,
+          short: isV13
+            ? `${file}:${line}: COPY --from=${fromRef} copies node_modules under pnpm 13 global virtual store (use \`virtualStoreType: project\` or \`pnpm deploy\`)`
+            : `${file}:${line}: COPY --from=${fromRef} copies node_modules — breaks in pnpm 13 global virtual store (use \`virtualStoreType: project\` or \`pnpm deploy\`)`,
+          fix: 'Set `virtualStoreType: project` in `pnpm-workspace.yaml`, add `ENV pnpm_config_virtual_store_type=project` before `pnpm install`, or copy the output of `pnpm deploy`',
+          docs: DOCS_V13,
+        })
+      );
+    }
+  }
+
+  return findings;
 }
 
 module.exports = { checkDockerfiles, checkDockerfileSource, copiesWorkspaceYaml, setsCiEnv };

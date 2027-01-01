@@ -56,6 +56,7 @@ CHECKS (v12.28+ to v13)
   FAIL  pnpm13-removed-env-command           \`pnpm env\` removed in v13 (use \`pnpm runtime\`)
   FAIL  pnpm13-removed-cli-flag              removed v13 CLI flags in CI, Dockerfiles, or scripts
   FAIL  pnpm13-unscoped-npmrc-auth           unscoped auth in .npmrc or auth.ini fails in v13
+  FAIL  pnpm13-docker-global-virtual-store multi-stage COPY node_modules breaks under v13 global store
 
 ALWAYS
   WARN  unreadable-input                 malformed YAML/JSON - reported, never fatal

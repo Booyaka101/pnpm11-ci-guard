@@ -170,4 +170,5 @@ module.exports = {
   parseDockerfile,
   extractAssignedKeys,
   detectEscapeChar,
+  stripQuotes,
 };

@@ -1,15 +1,15 @@
 'use strict';
 
-// Snapshot of the settings pnpm recognises in pnpm-workspace.yaml, read from pnpm's own
-// recognizer on 2026-12-11 against pnpm 12.29.0 / 13.0.0-alpha.0: the three key lists and
+// Snapshot of the settings pnpm recognises in pnpm-workspace.yaml, refreshed on 2026-12-25
+// against pnpm 12.31.0 / 13.0.0-alpha: the three key lists and
 // WorkspaceSettings / MachineSettings serde fields in pnpm/crates/config/src/known_settings.rs,
 // workspace_yaml/settings.rs, and workspace_yaml/machine.rs, unioned with config_types.rs and
 // the `include` key in pnpm/crates/workspace/src/include.rs. pnpm matches on camelCase, so
 // kebab-case spellings normalize via toCamelCase (pnpm warns about kebab-case separately).
 // Keys removed in pnpm 13 stay in KNOWN_SETTINGS so pnpm 12 pins still recognise them.
 
-const SNAPSHOT_DATE = '2026-12-11';
-const SNAPSHOT_PNPM_VERSION = '12.29.0 / 13.0.0-alpha.0';
+const SNAPSHOT_DATE = '2026-12-25';
+const SNAPSHOT_PNPM_VERSION = '12.31.0 / 13.0.0-alpha';
 
 const KNOWN_SETTINGS = [
   'access', 'addMissingPeerTypes', 'aggregateOutput', 'allowBuilds', 'allowNew',

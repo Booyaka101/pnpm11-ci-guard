@@ -73,22 +73,25 @@ function scan(options = {}) {
   const hasBuildApproval =
     pkgResult.buildApprovalConfig || workspaceGatesBuildScripts(rootDir);
 
+  const workspaceResult = checkWorkspaceYaml({
+    rootDir,
+    workspaceYaml,
+    pnpmPin: pkgResult.pnpmPin,
+  });
+  const hasProjectLocalVirtualStore = Boolean(workspaceResult.hasProjectLocalVirtualStore);
+
   const dockerResult = checkDockerfiles({
     rootDir,
     dockerfiles,
     hasWorkspaceYaml,
     hasBuildApproval,
+    hasProjectLocalVirtualStore,
     pnpmPin: pkgResult.pnpmPin,
   });
   const workflowResult = checkWorkflows({
     rootDir,
     workflows,
     actions,
-    pnpmPin: pkgResult.pnpmPin,
-  });
-  const workspaceResult = checkWorkspaceYaml({
-    rootDir,
-    workspaceYaml,
     pnpmPin: pkgResult.pnpmPin,
   });
   const npmrcResult = checkNpmrc({
@@ -151,6 +154,7 @@ function scan(options = {}) {
     suppressed,
     hasWorkspaceYaml,
     hasBuildApproval,
+    hasProjectLocalVirtualStore,
     pnpmPin: pkgResult.pnpmPin,
     scanned,
     fail,
